@@ -274,6 +274,8 @@
   function look(next: View): void {
     if (active || (next.zoom === view.zoom && next.x === view.x && next.y === view.y)) return;
     view = next;
+    // Nowhere to move to any more, so the hand would only stop you drawing.
+    if (next.zoom <= 1) hand = false;
     // One repaint per frame, however many events arrive in it.
     if (frameRequest) return;
     frameRequest = requestAnimationFrame(() => {
@@ -300,8 +302,63 @@
     return { x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height };
   }
 
+  /** Space held over the board turns the pointer into a hand, as drawing apps do. */
+  let spaceHeld = $state(false);
+  /**
+   * The Hand button: the same thing for a screen with no Space bar, where one
+   * finger otherwise has to mean drawing. On top of the picked tool rather than
+   * one of them, so switching it off leaves you with what you had.
+   */
+  let hand = $state(false);
+  /** The drag that is moving the view, from where it began. */
+  let pan = $state.raw<{ id: number; type: string; x: number; y: number; view: View; going: boolean } | null>(null);
+
+  function startPan(e: PointerEvent): void {
+    try {
+      canvas?.setPointerCapture(e.pointerId);
+    } catch {
+      /* as for a stroke: it still works, it just stops at the edge */
+    }
+    pan = { id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, view, going: e.pointerType !== "touch" };
+  }
+
+  function movePan(e: PointerEvent): void {
+    if (!pan || e.pointerId !== pan.id) return;
+    if (!pan.going) {
+      // A hand settling before the pen lands shifts a little. Wait for a drag
+      // that is clearly one, then start from here so the board doesn't jump.
+      if (Math.hypot(e.clientX - pan.x, e.clientY - pan.y) < 8) return;
+      pan = { ...pan, x: e.clientX, y: e.clientY, going: true };
+      return;
+    }
+    look(
+      clampView({
+        ...pan.view,
+        x: pan.view.x - (e.clientX - pan.x) * unitsPerPixel,
+        y: pan.view.y - (e.clientY - pan.y) * unitsPerPixel,
+      }),
+    );
+  }
+
+  /**
+   * Space also presses whichever button was clicked last, and after picking a
+   * tool that is always one. So it is only a hand while the pointer is over the
+   * board; anywhere else it is left to do what the keyboard expects of it.
+   */
+  function onSpace(e: KeyboardEvent): void {
+    if (!spaceHeld && !canvas?.matches(":hover")) return;
+    e.preventDefault();
+    spaceHeld = true;
+  }
+
+  function onKeyup(e: KeyboardEvent): void {
+    if (e.key !== " " || !spaceHeld) return;
+    e.preventDefault(); // Firefox presses the button on the way up
+    spaceHeld = false;
+  }
+
   function onWheel(e: WheelEvent): void {
-    if (!canvas) return;
+    if (!canvas || pan) return;
     // A trackpad pinch arrives as Ctrl+wheel too. Either way the browser would
     // zoom the whole page, which is never what was meant over the board.
     if (e.ctrlKey || e.metaKey) {
@@ -321,6 +378,7 @@
   let pinch: { a: number; b: number; view: View; from: Spot; apart: number } | null = null;
 
   function startPinch(): void {
+    pan = null;
     const [[a, p], [b, q]] = [...fingers] as [[number, { x: number; y: number }], [number, { x: number; y: number }]];
     pinch = {
       a,
@@ -401,11 +459,17 @@
     notice(e);
     if (e.pointerType === "touch") {
       if (fingerDown(e)) return;
-      if (penOnly) return;
+      // With a pen to draw with, a finger is free to move the board.
+      if (penOnly || hand) return view.zoom > 1 ? startPan(e) : undefined;
     } else if (e.pointerType === "pen") {
+      // The pen wins over whatever a hand was doing on the glass.
       pinch = null;
       fingers.clear();
+      if (pan?.type === "touch") pan = null;
     }
+    if (pan) return;
+    const middle = e.pointerType === "mouse" && e.button === 1;
+    if (!active && (middle || hand || (spaceHeld && e.pointerType !== "touch"))) return startPan(e);
     if (!canDraw) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (active) {
@@ -450,6 +514,7 @@
     notice(e);
     if (!canvas || !ctx) return;
     if (fingers.has(e.pointerId)) fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pan) return movePan(e);
     if (pinch) return movePinch();
     const rect = canvas.getBoundingClientRect();
     if (!active) {
@@ -475,6 +540,7 @@
 
   function onPointerUp(e: PointerEvent): void {
     fingerUp(e);
+    if (pan?.id === e.pointerId) pan = null;
     if (!active || e.pointerId !== active.id) return;
     const finished = live;
     release();
@@ -490,6 +556,7 @@
 
   function onPointerCancel(e: PointerEvent): void {
     fingerUp(e);
+    if (pan?.id === e.pointerId) pan = null;
     if (!active || e.pointerId !== active.id) return;
     // The system cancels a touch when it decides it was a palm. A cancelled pen
     // or mouse was still somebody drawing, so that work is kept.
@@ -720,6 +787,10 @@
 
   function pick(next: Tool): void {
     if (active) return;
+    const wasHand = hand;
+    hand = false;
+    // Coming back from the hand to the same tool, with a selection still held.
+    if (wasHand && next === tool) return;
     commitSelection();
     tool = next;
   }
@@ -754,6 +825,7 @@
       }
       return;
     }
+    if (key === " ") return onSpace(e);
     if (!selection || active) return;
     if (key === "escape") cancelSelection();
     else if (key === "delete" || key === "backspace") deleteSelection();
@@ -794,6 +866,15 @@
     });
   });
 
+  const touchscreen = window.matchMedia("(pointer: coarse)").matches;
+  const moveHint = $derived(
+    hand || penOnly
+      ? `Drag ${touchscreen ? "with a finger " : ""}to move around`
+      : touchscreen
+        ? "Drag with two fingers to move around"
+        : "Hold Space and drag to move around",
+  );
+
   const percent = (value: number, whole: number) => `${(value / whole) * 100}%`;
 
   const buttonBase = "shrink-0 rounded-[var(--radius-button)] border text-[12px] disabled:opacity-50";
@@ -801,7 +882,8 @@
   const chosen = "border-ink bg-ink text-white";
 </script>
 
-<svelte:window onkeydown={onKeydown} onpaste={onPaste} />
+<!-- A key released while another window has focus is never reported here. -->
+<svelte:window onkeydown={onKeydown} onkeyup={onKeyup} onblur={() => (spaceHeld = false)} onpaste={onPaste} />
 
 <div class="flex min-h-0 flex-1 flex-col">
   <!--
@@ -837,8 +919,13 @@
         onwheel={onWheel}
         style="touch-action: none;"
         class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-card)] border border-line bg-card select-none
-          {!canDraw
-          ? 'cursor-not-allowed opacity-60'
+          {canDraw ? '' : 'opacity-60'}
+          {pan
+          ? 'cursor-grabbing'
+          : spaceHeld || hand
+          ? 'cursor-grab'
+          : !canDraw
+          ? 'cursor-not-allowed'
           : tool === 'eraser'
             ? 'cursor-cell'
             : tool === 'select' && hover === 'resize'
@@ -878,8 +965,8 @@
           type="button"
           onclick={() => pick(name)}
           disabled={!canDraw}
-          aria-pressed={tool === name}
-          class="{buttonBase} px-3 py-1 {tool === name ? chosen : plain}"
+          aria-pressed={tool === name && !hand}
+          class="{buttonBase} px-3 py-1 {tool === name && !hand ? chosen : plain}"
         >
           {label}
         </button>
@@ -983,12 +1070,23 @@
         </button>
       </div>
 
+      <button
+        type="button"
+        onclick={() => (hand = !hand)}
+        disabled={view.zoom <= 1}
+        aria-pressed={hand}
+        title="Drag to move around while zoomed in"
+        class="{buttonBase} px-3 py-1 {hand ? chosen : plain}"
+      >
+        Hand
+      </button>
+
       {#if penSeen}
         <button
           type="button"
           onclick={() => (penOnly = !penOnly)}
           aria-pressed={penOnly}
-          title="Ignore fingers, so a resting hand doesn't draw"
+          title="Fingers move the board instead of drawing, so a resting hand leaves no marks"
           class="{buttonBase} px-3 py-1 {penOnly ? chosen : plain}"
         >
           Pen only
@@ -1004,6 +1102,8 @@
           <span class="hidden sm:inline">
             {selection ? "Click outside to place" : "Moves everyone's work"}
           </span>
+        {:else if view.zoom > 1}
+          <span class="hidden sm:inline">{moveHint}</span>
         {/if}
       </span>
 

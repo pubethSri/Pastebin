@@ -283,10 +283,13 @@ and only then does anyone else see it move. Delete and Duplicate are the same
 block with no destination, or with the original left behind.
 
 **Zoom in to draw detail.** Pinch on a tablet, Ctrl+scroll with a mouse, or use
-the − and + buttons, up to 400%; scroll to move around, and press the percentage
-to see the whole board again. It changes your view and nobody else's. The brush
+the − and + buttons, up to 400%. To move around, hold Space and drag, drag with
+the middle mouse button, or scroll; press the percentage to see the whole board
+again. It changes your view and nobody else's. The brush
 stays the same thickness on your screen, so drawing at 400% gives a line a
-quarter as thick on the board. With **Pen only** on, two fingers still zoom.
+quarter as thick on the board. On a touchscreen, two fingers always move and zoom. One finger moves the board
+when **Pen only** is on, since the pen does the drawing; without a pen, press
+**Hand** to make one finger move it, and press it again to draw.
 
 **Paste a picture** with Ctrl+V, or **Paste image** on a tablet, which has no
 Ctrl+V. It floats like a selection: drag it, size it by the corner, then click

@@ -490,6 +490,9 @@ puts a picture on a board.
   upload, the media table and the undo history as they were. Pictures load after
   the step that shows them, and the board replays when one lands, because a later
   move may have copied the gap it belonged in.
+- **One finger moves the board only when it isn't needed for drawing:** with Pen
+  only on, or the Hand button pressed. It has to travel 8 pixels first, so a hand
+  settling before the pen lands doesn't nudge the view.
 - **One finger is ambiguous, two are not.** The first finger of a pinch may start
   a line; the second takes it back if the line is under 300 ms old. Touches
   within half a second of a pen are a resting hand, not a pinch.
