@@ -1,6 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { BOARD_HEIGHT, BOARD_WIDTH, MAX_STROKE_POINTS, StrokeSchema } from "@pastebin/protocol";
-import { appendPoint, decode, encode, pressureOf, simplify, toBoard, widthAt, type Point } from "../src/lib/stroke";
+import {
+  appendPoint,
+  curveBetween,
+  decode,
+  DETAIL,
+  detailAt,
+  encode,
+  pressureOf,
+  simplify,
+  toBoard,
+  widthAt,
+  type Point,
+} from "../src/lib/stroke";
 
 const p = (x: number, y: number): Point => ({ x, y });
 
@@ -50,7 +62,7 @@ describe("simplify", () => {
     );
     const kept = simplify(points);
     expect(kept.length).toBeLessThan(points.length / 5);
-    expect(maxDeviation(points, kept)).toBeLessThanOrEqual(2 + 1e-9);
+    expect(maxDeviation(points, kept)).toBeLessThanOrEqual(DETAIL + 1e-9);
   });
 
   test("a straight line collapses to its two ends", () => {
@@ -222,5 +234,71 @@ describe("pen pressure", () => {
 
   test("a mouse stroke carries no pressure at all", () => {
     expect("z" in encode([p(1, 1), p(50, 80)], 3, false)).toBe(false);
+  });
+});
+
+describe("zooming in", () => {
+  test("the visible part of the board is what the canvas maps onto", () => {
+    const view = { zoom: 4, x: 1600, y: 1200 };
+    const box = rect(800);
+    expect(toBoard(0, 0, box, view)).toEqual(p(1600, 1200));
+    expect(toBoard(box.width, box.height, box, view)).toEqual(p(3200, 2400));
+    // Off the edge of the canvas is clamped to what you can see, not to the board.
+    expect(toBoard(9999, 9999, box, view)).toEqual(p(3200, 2400));
+  });
+
+  test("detail too small to keep at full view is kept up close", () => {
+    // A squiggle a few units high: a straight line from afar, a shape at 4×.
+    const points = Array.from({ length: 120 }, (_, i) => p(1000 + i * 2, 1000 + Math.round(Math.sin(i / 6) * 4)));
+    expect(encode(points, 3, false).p.length / 2).toBeLessThan(4);
+    expect(encode(points, 3, false, detailAt(4)).p.length / 2).toBeGreaterThan(6);
+  });
+
+  test("small steps are taken up close and skipped at full view", () => {
+    expect(appendPoint([p(100, 100)], p(103, 100))).toBe(false);
+    expect(appendPoint([p(100, 100)], p(103, 100), detailAt(4))).toBe(true);
+  });
+});
+
+describe("curveBetween", () => {
+  const bezier = (a: Point, c1: Point, c2: Point, b: Point, t: number): Point => {
+    const s = 1 - t;
+    const at = (k: "x" | "y") => s ** 3 * a[k] + 3 * s * s * t * c1[k] + 3 * s * t * t * c2[k] + t ** 3 * b[k];
+    return { x: at("x"), y: at("y") };
+  };
+  const walk = (points: Point[]) =>
+    points.slice(0, -1).flatMap((a, i) => {
+      const [c1, c2] = curveBetween(points, i);
+      return [0, 0.2, 0.4, 0.6, 0.8].map((t) => bezier(a, c1, c2, points[i + 1]!, t));
+    });
+
+  test("a simplified circle is rounder than its straight sides", () => {
+    const circle = Array.from({ length: 200 }, (_, i) =>
+      p(Math.round(3000 + 900 * Math.cos(i / 31.5)), Math.round(2400 + 900 * Math.sin(i / 31.5))),
+    );
+    const kept = simplify(circle);
+    const off = (q: Point) => Math.abs(Math.hypot(q.x - 3000, q.y - 2400) - 900);
+    const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
+    const straight = kept.slice(0, -1).flatMap((a, i) =>
+      [0, 0.2, 0.4, 0.6, 0.8].map((t) => ({ x: a.x + (kept[i + 1]!.x - a.x) * t, y: a.y + (kept[i + 1]!.y - a.y) * t })),
+    );
+    expect(mean(walk(kept).map(off))).toBeLessThan(mean(straight.map(off)) / 1.5);
+  });
+
+  test("a curve never strays further than simplification already allowed", () => {
+    // Long sides meeting at a shallow angle: rounding this off freely would
+    // bend two lines that were drawn straight.
+    const bend = [p(0, 1000), p(3000, 1000), p(5800, 2200)];
+    expect(maxDeviation(walk(bend), bend)).toBeLessThanOrEqual(DETAIL + 1e-9);
+  });
+
+  test("a sharp corner stays a corner", () => {
+    const corner = [p(0, 0), p(1000, 0), p(1000, 1000)];
+    expect(maxDeviation(walk(corner), corner)).toBeLessThan(1e-9);
+  });
+
+  test("repeated points don't produce NaN", () => {
+    const points = [p(5, 5), p(5, 5), p(90, 5), p(90, 5)];
+    for (const q of walk(points)) expect(Number.isFinite(q.x) && Number.isFinite(q.y)).toBe(true);
   });
 });

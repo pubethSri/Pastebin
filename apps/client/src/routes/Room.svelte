@@ -139,6 +139,13 @@
     if (problems.length > 0) socket.lastError = { code: "BAD_FILE", message: summarise(problems) };
   }
 
+  /** The board decides where a picture goes, so this only gets it to the server. */
+  function uploadForBoard(file: File) {
+    const session = socket.sessionForUpload;
+    if (!session) throw new Error("not connected to the room");
+    return uploadImage(file, session);
+  }
+
   /** Three is enough to see the pattern; past that a count reads better than a wall. */
   function summarise(problems: string[]): string {
     if (problems.length === 1) return problems[0]!;
@@ -289,6 +296,9 @@
         errorSignal={socket.lastError}
         onStroke={(stroke) => socket.postStroke(stroke)}
         onMove={(id, move) => socket.postMove(id, move)}
+        onUpload={uploadForBoard}
+        onPlaceImage={(id, mediaId, place) => socket.placeImage(id, mediaId, place)}
+        onProblem={(message) => (socket.lastError = { code: "BAD_FILE", message })}
         onUndo={() => socket.undo()}
         onRedo={() => socket.redo()}
         onClearMine={() => socket.clearMine()}

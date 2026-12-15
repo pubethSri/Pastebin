@@ -114,6 +114,25 @@ export const MoveSchema = z
 export type Move = z.infer<typeof MoveSchema>;
 
 /**
+ * Where a picture sits on a board: `[x, y, width, height]` in board units. Like
+ * a stroke or a move it is one step in the replay, so drawing over it, erasing
+ * it, moving it and undoing it need nothing of their own.
+ */
+export const PlacementSchema = z
+  .object({
+    r: z.tuple([
+      z.number().int().min(0),
+      z.number().int().min(0),
+      z.number().int().positive(),
+      z.number().int().positive(),
+    ]),
+  })
+  .refine((p) => p.r[0] + p.r[2] <= BOARD_WIDTH && p.r[1] + p.r[3] <= BOARD_HEIGHT, {
+    message: "the picture must lie inside the board",
+  });
+export type Placement = z.infer<typeof PlacementSchema>;
+
+/**
  * `connected` is live socket state and is the only field here that isn't
  * persisted — membership outlives a session on purpose, because owning what you
  * pasted has to survive closing the tab.
@@ -185,7 +204,10 @@ export const BlockSchema = z.object({
    * whole reason a stroke is a block in the first place.
    */
   kind: z.enum(["text", "image", "stroke", "move"]),
-  /** Always a string — "" on an image block, so nothing has to null-check it. */
+  /**
+   * Always a string, so nothing has to null-check it. On an image block it is
+   * "" in a text paper and a JSON `Placement` on a board.
+   */
   text: z.string(),
   /**
    * Where the text came from, when it came from a dropped file rather than the

@@ -83,7 +83,8 @@ bun run check
   page's title and description. Nothing is fetched just because a link was
   pasted.
 - **Whiteboards**: a paper can be a shared drawing surface instead of a feed —
-  brush with pen pressure, eraser, select-and-move, and undo/redo. See *Whiteboards* below.
+  brush with pen pressure, eraser, select-and-move, zoom, pasted pictures and
+  undo/redo. See *Whiteboards* below.
 - **Images and GIFs**: Ctrl+V a screenshot, drop a file, or use the picker.
 - **Text and code files**: drop a `.ts`, a `.csv`, a bare `Dockerfile` — it
   becomes an ordinary text block, labelled with the filename it came from. See
@@ -281,9 +282,21 @@ A selection floats until you click outside it, press Enter or pick another tool,
 and only then does anyone else see it move. Delete and Duplicate are the same
 block with no destination, or with the original left behind.
 
+**Zoom in to draw detail.** Pinch on a tablet, Ctrl+scroll with a mouse, or use
+the − and + buttons, up to 400%; scroll to move around, and press the percentage
+to see the whole board again. It changes your view and nobody else's. The brush
+stays the same thickness on your screen, so drawing at 400% gives a line a
+quarter as thick on the board. With **Pen only** on, two fingers still zoom.
+
+**Paste a picture** with Ctrl+V, or **Paste image** on a tablet, which has no
+Ctrl+V. It floats like a selection: drag it, size it by the corner, then click
+outside to put it down. After that it is part of the drawing, so you can draw on
+it, erase it, cut it up and undo it. The button needs HTTPS, because browsers
+don't let a page read the clipboard without it; Ctrl+V works either way.
+
 **Undo hides, it doesn't delete.** The server keeps each member's last 100
 actions per board (`board_actions`), so undo works the same from a second tab or
-after a reconnect, and covers strokes, erasing, moves and **Clear mine**. A
+after a reconnect, and covers strokes, erasing, moves, pictures and **Clear mine**. A
 hidden block keeps its row, which is what lets redo put it back *in its old
 place*: appended at the end instead, a redone eraser stroke would rub out
 whatever had been drawn since. Every query is scoped by author, so undo cannot
@@ -304,7 +317,7 @@ get a hole through the card instead. Nothing is actually destroyed by erasing:
 the strokes underneath are still blocks, so when the erasure's author undoes it
 or clears their strokes, **the work under it comes back** — verified, not assumed.
 
-**One shared coordinate space.** Strokes are integers in a fixed 1600×1200 board
+**One shared coordinate space.** Strokes are integers in a fixed 6400×4800 board
 and each viewer letterboxes it to fit, which is the only way a phone and a
 desktop see the same drawing rather than different crops of one. Two things in
 `DrawView.svelte` look like styling and are not:
@@ -323,7 +336,7 @@ some empty space above and below. It is one constant in `limits.ts` if you would
 rather favour the phone.
 
 **Wire cost.** Strokes are simplified with Ramer–Douglas–Peucker before posting:
-a 161-point drag stores as 40 points and 351 bytes. That matters because every
+a 161-point drag stores as about 27 points and 270 bytes. That matters because every
 stroke is re-sent to every joiner, and phones rejoin whenever the screen wakes.
 `MAX_STROKES_PER_PAPER` is 5000, separate from the 1000 that was written for
 pastes — a sketch would spend that in a sitting.

@@ -126,7 +126,7 @@ On `aarch64`, swap the filename for `pastebin-linux-arm64`.
 ./pastebin --version
 ```
 
-Expect `pastebin 0.1.0 (protocol v7)`. A permission error means the `chmod`
+Expect `pastebin 0.1.0 (protocol v8)`. A permission error means the `chmod`
 was skipped; `Illegal instruction` means see 1.1.
 
 ### 1.3 Join

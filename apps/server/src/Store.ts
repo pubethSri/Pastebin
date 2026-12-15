@@ -407,19 +407,21 @@ export class Store {
   }
 
   /**
-   * A stroke or a move, stored as JSON in the text column. Nothing about it is
-   * special: it is an author-owned block, so deletion, the authorship gate and
-   * the snapshot all work on it without knowing what it is. The one addition is
-   * the history row, in the same transaction, that makes it undoable.
+   * A stroke, a move or a placed picture, with its geometry as JSON in the text
+   * column. Nothing about it is special: it is an author-owned block, so
+   * deletion, the authorship gate and the snapshot all work on it without
+   * knowing what it is. The one addition is the history row, in the same
+   * transaction, that makes it undoable.
    */
   addBoardBlock(
     paperId: string,
     author: MemberRow,
-    kind: "stroke" | "move",
+    kind: "stroke" | "move" | "image",
     json: string,
+    mediaId: string | null = null,
   ): { block: Block; rev: number } {
     return this.db.transaction(() => {
-      const added = this.insertBlock(paperId, author, { kind, text: json, filename: null, mediaId: null });
+      const added = this.insertBlock(paperId, author, { kind, text: json, filename: null, mediaId });
       this.recordAction(paperId, author.id, added.block.id);
       return added;
     })();

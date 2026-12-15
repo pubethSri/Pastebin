@@ -973,3 +973,88 @@ describe("board history", () => {
     }
   });
 });
+
+describe("pictures on a board", () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const place = { r: [100, 100, 800, 600] as [number, number, number, number] };
+
+  function board() {
+    const s = scenario(2);
+    const [alice, bob] = s.members;
+    s.room.handleIntent(alice!.conn, { type: "paper.create", payload: { title: "Board", kind: "draw" } });
+    const drawId = s.store.listPaperSummaries(s.room.id).find((p) => p.kind === "draw")!.id;
+    for (const m of s.members) s.room.handleIntent(m.conn, { type: "paper.open", payload: { paperId: drawId } });
+    const media = s.store.addMedia(s.room.id, { mime: "image/png", width: 8, height: 6, name: null, data: PNG });
+    return { ...s, alice: alice!, bob: bob!, drawId, media };
+  }
+
+  test("everyone gets the picture and where it goes, and it can be undone and redone", () => {
+    const { room, store, alice, bob, drawId, media } = board();
+    const payload = { paperId: drawId, mediaId: media.id, place };
+    expect(room.handleIntent(alice.conn, { type: "block.placeImage", payload }).ok).toBe(true);
+
+    const { block } = bob.ws.last("block.added").payload;
+    expect(block.kind).toBe("image");
+    expect(block.media.id).toBe(media.id);
+    expect(JSON.parse(block.text)).toEqual(place);
+
+    room.handleIntent(alice.conn, { type: "board.undo", payload: { paperId: drawId } });
+    expect(store.countBlocks(drawId)).toBe(0);
+    room.handleIntent(alice.conn, { type: "board.redo", payload: { paperId: drawId } });
+    // Back with its media attached, not just its geometry.
+    expect(bob.ws.last("blocks.restored").payload.blocks[0].block.media.id).toBe(media.id);
+  });
+
+  test("a text paper won't take one, nor a board somebody else's upload", () => {
+    const { room, manager, store, alice, drawId, paperId, media } = board();
+    const tryIt = (payload: { paperId: string; mediaId: string }) =>
+      room.handleIntent(alice.conn, { type: "block.placeImage", payload: { ...payload, place } });
+
+    expect(tryIt({ paperId, mediaId: media.id })).toMatchObject({ ok: false, code: "WRONG_PAPER_KIND" });
+    const elsewhere = store.addMedia(manager.create().id, { mime: "image/png", width: 1, height: 1, name: null, data: PNG });
+    expect(tryIt({ paperId: drawId, mediaId: elsewhere.id })).toMatchObject({ ok: false, code: "MEDIA_NOT_FOUND" });
+  });
+});
+
+describe("the finer board grid", () => {
+  let cleanup: string | null = null;
+  afterEach(() => {
+    if (cleanup) removeTemp(cleanup);
+    cleanup = null;
+  });
+
+  test("drawings from before it are converted once, hidden ones included", () => {
+    const { path, db } = openTemp();
+    cleanup = path;
+    const store = new Store(db);
+    const room = new RoomManager(store).create();
+    const alice = room.addMember("Alice");
+    const boardId = store.createPaper(room.id, "Board", "draw").id;
+    const old = [
+      { kind: "stroke" as const, body: { w: 3, e: 0, p: [10, 20, 30, 40], z: [50, 60] } },
+      { kind: "move" as const, body: { r: [10, 20, 30, 40], to: [100, 200], cut: 1 } },
+      { kind: "move" as const, body: { r: [10, 20, 30, 40], to: null, cut: 1 } },
+      { kind: "stroke" as const, body: { w: 24, e: 1, p: [5, 5] } },
+    ];
+    for (const { kind, body } of old) store.addBoardBlock(boardId, alice, kind, JSON.stringify(body));
+    store.undoBoard(boardId, alice.id);
+    const text = '{"w":3,"p":[1,2]}'; // a paste that merely looks like a stroke
+    const textId = room.firstPaperId();
+    store.addBlock(textId, alice, text);
+    db.exec("PRAGMA user_version = 0"); // as any database from before was
+    db.close();
+
+    openDb(path).close();
+    const again = openDb(path); // and opening it once more must not convert twice
+    const after = new Store(again);
+    after.redoBoard(boardId, alice.id);
+    expect(after.listBlocks(boardId).map((b) => JSON.parse(b.text))).toEqual([
+      { w: 12, e: 0, p: [40, 80, 120, 160], z: [50, 60] },
+      { r: [40, 80, 120, 160], to: [400, 800], cut: 1 },
+      { r: [40, 80, 120, 160], to: null, cut: 1 },
+      { w: 96, e: 1, p: [20, 20] },
+    ]);
+    expect(after.listBlocks(textId)[0]!.text).toBe(text);
+    again.close();
+  });
+});

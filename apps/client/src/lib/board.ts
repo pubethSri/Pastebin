@@ -1,16 +1,19 @@
-import { BOARD_HEIGHT, BOARD_WIDTH, MoveSchema, type Block, type Move } from "@pastebin/protocol";
-import { decode, widthAt, type Point } from "./stroke";
+import {
+  BOARD_HEIGHT,
+  BOARD_WIDTH,
+  MAX_ZOOM,
+  MoveSchema,
+  PlacementSchema,
+  type Block,
+  type Move,
+} from "@pastebin/protocol";
+import { decode, widthAt, type Point, type View } from "./stroke";
 
 /**
- * Painting a board, and the geometry of a selection on it.
- *
- * A board is a list of steps replayed in order: draw this, erase that, take
- * this box and put it there. Everything here is one of those steps or the
- * arithmetic behind one; what is on screen at any moment is DrawView's business.
+ * What a board is made of, and the arithmetic of looking at it: steps parsed
+ * from blocks, selection boxes, zooming. Putting any of it on a canvas is
+ * render.ts's business; what is on screen at any moment is DrawView's.
  */
-
-/** The parts of a block that painting needs, so an unsent stroke can be painted too. */
-export type BoardItem = Pick<Block, "kind" | "text" | "authorColor">;
 
 export interface Rect {
   x: number;
@@ -19,135 +22,68 @@ export interface Rect {
   h: number;
 }
 
-/* -------------------------------- painting ------------------------------- */
+/* --------------------------------- steps --------------------------------- */
 
-/** Pieces a tapering segment is split into. Past this the steps are invisible. */
-const MAX_TAPER_STEPS = 24;
+/** A board is a list of these, replayed in order. */
+export type Step =
+  | { kind: "stroke"; color: string; width: number; eraser: boolean; points: Point[]; box: Rect }
+  | { kind: "move"; move: Move }
+  | { kind: "image"; mediaId: string; box: Rect };
 
-/** One segment, stepping through widths when pressure changes along it. */
-export function paintSegment(ctx: CanvasRenderingContext2D, width: number, a: Point, b: Point): void {
-  const from = widthAt(width, a.z);
-  const to = widthAt(width, b.z);
-  // A canvas line has one width, so a taper is several short lines. Round caps
-  // hide the joins, and half a unit per step is below what the eye picks out.
-  const steps = Math.max(1, Math.min(MAX_TAPER_STEPS, Math.ceil(Math.abs(to - from) / 0.5)));
-  for (let i = 0; i < steps; i++) {
-    const start = i / steps;
-    const end = (i + 1) / steps;
-    ctx.lineWidth = from + (to - from) * ((start + end) / 2);
-    ctx.beginPath();
-    ctx.moveTo(a.x + (b.x - a.x) * start, a.y + (b.y - a.y) * start);
-    ctx.lineTo(a.x + (b.x - a.x) * end, a.y + (b.y - a.y) * end);
-    ctx.stroke();
+const rectOf = ([x, y, w, h]: [number, number, number, number]): Rect => ({ x, y, w, h });
+
+export function strokeStep(color: string, width: number, eraser: boolean, points: Point[]): Step {
+  // Everything the stroke could touch, so a zoomed-in view can skip the ones
+  // it can't see. Wide enough for the hardest press, and for a curve's bulge.
+  const margin = widthAt(width, 100) + 8;
+  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const p of points) {
+    left = Math.min(left, p.x);
+    top = Math.min(top, p.y);
+    right = Math.max(right, p.x);
+    bottom = Math.max(bottom, p.y);
   }
+  const box = {
+    x: left - margin,
+    y: top - margin,
+    w: right - left + margin * 2,
+    h: bottom - top + margin * 2,
+  };
+  return { kind: "stroke", color, width, eraser, points, box };
 }
 
-/** A tap. A zero-length line doesn't reliably paint even with a round cap. */
-export function paintDot(ctx: CanvasRenderingContext2D, width: number, p: Point): void {
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, widthAt(width, p.z) / 2, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-/**
- * The eraser is a stroke like any other, drawn `destination-out`.
- *
- * That is why the canvas is never filled with a background colour — the paper
- * colour is CSS behind a transparent canvas, so erasing punches through to it
- * and reads exactly like erasing. Fill the canvas and you get a hole through
- * the card instead.
- */
-export function arm(ctx: CanvasRenderingContext2D, color: string, eraser: boolean): void {
-  ctx.globalCompositeOperation = eraser ? "destination-out" : "source-over";
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-}
-
-export function paintPoints(ctx: CanvasRenderingContext2D, width: number, points: Point[]): void {
-  if (points.length === 1) return paintDot(ctx, width, points[0]!);
-
-  if (points[0]?.z !== undefined) {
-    for (let i = 1; i < points.length; i++) paintSegment(ctx, width, points[i - 1]!, points[i]!);
-    return;
+/** Null for a block that isn't a board step, or whose geometry is malformed. */
+export function parseStep(block: Block): Step | null {
+  if (block.kind === "stroke") {
+    const stroke = decode(block.text);
+    return stroke && strokeStep(block.authorColor, stroke.width, stroke.eraser, stroke.points);
   }
-  // No pressure, so one width throughout: a single path, as it always was.
-  ctx.lineWidth = width;
-  ctx.beginPath();
-  points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-  ctx.stroke();
-}
-
-/**
- * Replays a move: lifts the box's pixels, blanks where they were, and puts them
- * down again at the destination.
- *
- * Works in whole device pixels. Copying to a fractional position would resample
- * the drawing, and each further move of the same thing would blur it again.
- */
-export function paintMove(ctx: CanvasRenderingContext2D, move: Move): void {
-  const { canvas } = ctx;
-  const scale = canvas.width / BOARD_WIDTH;
-  const px = (units: number) => Math.round(units * scale);
-  const [x, y, w, h] = move.r;
-  const left = px(x);
-  const top = px(y);
-  const width = Math.min(canvas.width, px(x + w)) - left;
-  const height = Math.min(canvas.height, px(y + h)) - top;
-  if (width <= 0 || height <= 0) return;
-
-  let lifted: HTMLCanvasElement | null = null;
-  if (move.to) {
-    // Via a second canvas, because the two boxes may overlap and blanking the
-    // first would take a bite out of what is about to be put down.
-    lifted = document.createElement("canvas");
-    lifted.width = width;
-    lifted.height = height;
-    lifted.getContext("2d")!.drawImage(canvas, left, top, width, height, 0, 0, width, height);
-  }
-
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.globalCompositeOperation = "source-over";
-  if (move.cut) ctx.clearRect(left, top, width, height);
-  if (lifted && move.to) ctx.drawImage(lifted, px(move.to[0]), px(move.to[1]));
-  ctx.restore();
-}
-
-export function paintItem(ctx: CanvasRenderingContext2D, item: BoardItem): void {
-  if (item.kind === "move") {
-    const move = decodeMove(item.text);
-    if (move) paintMove(ctx, move);
-    return;
-  }
-  const stroke = decode(item.text);
-  if (!stroke || stroke.points.length === 0) return;
-  arm(ctx, item.authorColor, stroke.eraser);
-  paintPoints(ctx, stroke.width, stroke.points);
-}
-
-/** Unpacks a stored move. Null for anything malformed rather than throwing. */
-export function decodeMove(json: string): Move | null {
   try {
-    const parsed = MoveSchema.safeParse(JSON.parse(json));
-    return parsed.success ? parsed.data : null;
+    if (block.kind === "move") {
+      const move = MoveSchema.safeParse(JSON.parse(block.text));
+      return move.success ? { kind: "move", move: move.data } : null;
+    }
+    if (block.kind === "image" && block.media) {
+      const place = PlacementSchema.safeParse(JSON.parse(block.text));
+      return place.success ? { kind: "image", mediaId: block.media.id, box: rectOf(place.data.r) } : null;
+    }
   } catch {
-    return null;
+    /* not JSON — one bad block shouldn't take the board down */
   }
+  return null;
 }
 
 /* ------------------------------- selections ------------------------------ */
 
-/** The box between two corners, whichever way it was dragged. Null if too small to mean it. */
-export function rectBetween(a: Point, b: Point): Rect | null {
+/** The box between two corners, whichever way it was dragged. Null if smaller than `least`. */
+export function rectBetween(a: Point, b: Point, least: number): Rect | null {
   const rect = {
     x: Math.min(a.x, b.x),
     y: Math.min(a.y, b.y),
     w: Math.abs(a.x - b.x),
     h: Math.abs(a.y - b.y),
   };
-  return rect.w < 6 || rect.h < 6 ? null : rect;
+  return rect.w < least || rect.h < least ? null : rect;
 }
 
 export const contains = (r: Rect, p: Point): boolean =>
@@ -160,6 +96,68 @@ export function keepInside(r: Rect): Rect {
     x: Math.max(0, Math.min(BOARD_WIDTH - r.w, r.x)),
     y: Math.max(0, Math.min(BOARD_HEIGHT - r.h, r.y)),
   };
+}
+
+/**
+ * Where a pasted picture first appears: in the middle of what you are looking
+ * at, at its own size on screen, or shrunk to leave room to grab and drag it.
+ */
+export function placePicture(width: number, height: number, view: View, unitsPerPixel: number): Rect {
+  const visible = { w: BOARD_WIDTH / view.zoom, h: BOARD_HEIGHT / view.zoom };
+  const natural = { w: width * unitsPerPixel, h: height * unitsPerPixel };
+  const shrink = Math.min(1, (visible.w * 0.6) / natural.w, (visible.h * 0.6) / natural.h);
+  const w = Math.max(1, Math.round(natural.w * shrink));
+  const h = Math.max(1, Math.round(natural.h * shrink));
+  return keepInside({
+    x: Math.round(view.x + (visible.w - w) / 2),
+    y: Math.round(view.y + (visible.h - h) / 2),
+    w,
+    h,
+  });
+}
+
+/** Resizes a picture by its bottom right corner, keeping its shape and staying on the board. */
+export function resizeTo(r: Rect, corner: Point, least: number): Rect {
+  const shape = r.w / r.h;
+  const most = Math.min(BOARD_WIDTH - r.x, (BOARD_HEIGHT - r.y) * shape);
+  const floor = Math.min(most, least * Math.max(1, shape));
+  // Whichever direction was dragged further leads, so it follows the pointer.
+  const w = Math.min(most, Math.max(floor, corner.x - r.x, (corner.y - r.y) * shape));
+  return {
+    ...r,
+    w: Math.max(1, Math.floor(w)),
+    h: Math.max(1, Math.min(BOARD_HEIGHT - r.y, Math.round(w / shape))),
+  };
+}
+
+/* --------------------------------- zooming -------------------------------- */
+
+/** Keeps a view on the board: never closer than MAX_ZOOM, never past an edge. */
+export function clampView(v: View): View {
+  const zoom = Math.max(1, Math.min(MAX_ZOOM, v.zoom));
+  return {
+    zoom,
+    x: Math.max(0, Math.min(BOARD_WIDTH - BOARD_WIDTH / zoom, v.x)),
+    y: Math.max(0, Math.min(BOARD_HEIGHT - BOARD_HEIGHT / zoom, v.y)),
+  };
+}
+
+/** A spot on screen, as a fraction of the visible board: 0 is left or top, 1 is right or bottom. */
+export interface Spot {
+  x: number;
+  y: number;
+}
+
+/**
+ * Zooms so that whatever was at `from` ends up at `to`. With the two the same
+ * that is zooming at the mouse; with them apart it is a pinch that also drags,
+ * and the drawing stays stuck to your fingers.
+ */
+export function zoomView(view: View, zoom: number, from: Spot, to: Spot = from): View {
+  const next = Math.max(1, Math.min(MAX_ZOOM, zoom));
+  const x = view.x + (from.x * BOARD_WIDTH) / view.zoom;
+  const y = view.y + (from.y * BOARD_HEIGHT) / view.zoom;
+  return clampView({ zoom: next, x: x - (to.x * BOARD_WIDTH) / next, y: y - (to.y * BOARD_HEIGHT) / next });
 }
 
 /* -------------------------------- restoring ------------------------------ */

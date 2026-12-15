@@ -6,6 +6,7 @@ import {
   MAX_FILENAME_CHARS,
   MAX_STROKE_POINTS,
   MoveSchema,
+  PlacementSchema,
   PROTOCOL_VERSION,
   RoomCodeSchema,
   ServerMessageSchema,
@@ -15,8 +16,8 @@ import {
 describe("protocol", () => {
   // A literal on purpose: bumping the version should fail here and send you to
   // look at the client before you ship a wire change.
-  test("PROTOCOL_VERSION is 7", () => {
-    expect(PROTOCOL_VERSION).toBe(7);
+  test("PROTOCOL_VERSION is 8", () => {
+    expect(PROTOCOL_VERSION).toBe(8);
   });
 
   test("room codes normalise to four uppercase letters", () => {
@@ -77,19 +78,26 @@ describe("protocol", () => {
     const ok = [
       { r: [10, 10, 100, 100], to: [50, 50], cut: 1 },
       { r: [10, 10, 100, 100], to: [50, 50], cut: 0 },
-      { r: [0, 0, 1600, 1200], to: null, cut: 1 },
+      { r: [0, 0, BOARD_WIDTH, BOARD_HEIGHT], to: null, cut: 1 },
     ];
     for (const move of ok) expect(MoveSchema.safeParse(move).success).toBe(true);
 
     const rejected = [
-      { r: [1550, 10, 100, 100], to: [0, 0], cut: 1 }, // box hangs off the edge
-      { r: [10, 10, 100, 100], to: [1550, 10], cut: 1 }, // lands off the edge
+      { r: [BOARD_WIDTH - 50, 10, 100, 100], to: [0, 0], cut: 1 }, // box hangs off the edge
+      { r: [10, 10, 100, 100], to: [BOARD_WIDTH - 50, 10], cut: 1 }, // lands off the edge
       { r: [10, 10, 100, 100], to: [-5, 10], cut: 1 },
       { r: [10, 10, 0, 100], to: [50, 50], cut: 1 }, // no area
       { r: [10, 10, 100, 100], to: [10, 10], cut: 1 }, // goes nowhere
       { r: [10, 10, 100, 100], to: null, cut: 0 }, // neither cut nor placed
     ];
     for (const move of rejected) expect(MoveSchema.safeParse(move).success).toBe(false);
+  });
+
+  test("a placed picture stays on the board", () => {
+    expect(PlacementSchema.safeParse({ r: [0, 0, BOARD_WIDTH, BOARD_HEIGHT] }).success).toBe(true);
+    for (const r of [[1, 0, BOARD_WIDTH, 10], [0, 0, 0, 10], [-1, 0, 10, 10], [0, 0, 10.5, 10]]) {
+      expect(PlacementSchema.safeParse({ r }).success).toBe(false);
+    }
   });
 
   test("a stroke's geometry is validated, not trusted", () => {
@@ -113,10 +121,10 @@ describe("protocol", () => {
   });
 
   test("x and y are bounded separately, not by the larger of the two", () => {
-    // The board isn't square, so a y of 1500 is off it even though an x of 1500
+    // The board isn't square, so a y of 6000 is off it even though an x of 6000
     // is fine. A single shared bound would have let this through.
-    expect(StrokeSchema.safeParse({ w: 3, e: 0, p: [1500, 100] }).success).toBe(true);
-    expect(StrokeSchema.safeParse({ w: 3, e: 0, p: [100, 1500] }).success).toBe(false);
+    expect(StrokeSchema.safeParse({ w: 3, e: 0, p: [6000, 100] }).success).toBe(true);
+    expect(StrokeSchema.safeParse({ w: 3, e: 0, p: [100, 6000] }).success).toBe(false);
   });
 
   test("paper.create defaults to a text paper when no kind is given", () => {

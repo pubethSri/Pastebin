@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import type { Move, Stroke } from "@pastebin/protocol";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -132,7 +133,44 @@ export function openDb(path: string): Database {
   // back puts it in its old place in the order.
   addColumnIfMissing(db, "blocks", "hidden_by", "INTEGER");
 
+  rescaleBoards(db);
   return db;
+}
+
+/**
+ * The board grid became four times finer so that zooming in has something to
+ * zoom into. Everything already drawn is in the old, coarser units and would
+ * otherwise reappear at quarter size in the top left corner.
+ *
+ * `user_version` is SQLite's own slot for exactly this — it starts at 0 — and is
+ * set in the same transaction, so a crash half way leaves the old drawings to be
+ * converted next time rather than some of them converted twice. Hidden blocks
+ * are included: an undone stroke can still be redone.
+ */
+function rescaleBoards(db: Database): void {
+  const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+  if (version >= 1) return;
+
+  const FINER = 4;
+  const scale = (values: number[]) => values.map((v) => v * FINER);
+  db.transaction(() => {
+    const update = db.query("UPDATE blocks SET text = ? WHERE id = ?");
+    const rows = db
+      .query<{ id: string; kind: string; text: string }, []>(
+        "SELECT id, kind, text FROM blocks WHERE kind IN ('stroke', 'move')",
+      )
+      .all();
+    for (const row of rows) {
+      if (row.kind === "stroke") {
+        const stroke = JSON.parse(row.text) as Stroke;
+        update.run(JSON.stringify({ ...stroke, w: stroke.w * FINER, p: scale(stroke.p) }), row.id);
+      } else {
+        const move = JSON.parse(row.text) as Move;
+        update.run(JSON.stringify({ ...move, r: scale(move.r), to: move.to && scale(move.to) }), row.id);
+      }
+    }
+    db.exec("PRAGMA user_version = 1");
+  })();
 }
 
 function addColumnIfMissing(db: Database, table: string, column: string, ddl: string): void {

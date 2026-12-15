@@ -6,6 +6,7 @@ import {
   type PaperState,
   type PublicRoomState,
   type Move,
+  type Placement,
   type Stroke,
 } from "@pastebin/protocol";
 import { restoreBlocks } from "./board";
@@ -303,6 +304,11 @@ class RoomSocket {
    */
   postMove(paperId: string, move: Move): void {
     this.send({ type: "block.postMove", payload: { paperId, move } });
+  }
+
+  /** As above: the board may be closing as the picture is put down. */
+  placeImage(paperId: string, mediaId: string, place: Placement): void {
+    this.send({ type: "block.placeImage", payload: { paperId, mediaId, place } });
   }
 
   undo(): void {

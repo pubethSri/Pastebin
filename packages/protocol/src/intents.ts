@@ -6,6 +6,7 @@ import {
   MoveSchema,
   PaperKindSchema,
   PaperTitleSchema,
+  PlacementSchema,
   RoomCodeSchema,
   StrokeSchema,
 } from "./state";
@@ -147,6 +148,16 @@ export const BlockPostMoveIntentSchema = z.object({
 });
 
 /**
+ * Puts an already-uploaded image on a draw paper. Its own intent rather than a
+ * placement bolted onto `block.postImage`, for the reason given there: neither
+ * half would mean anything on the other kind of paper.
+ */
+export const BlockPlaceImageIntentSchema = z.object({
+  type: z.literal("block.placeImage"),
+  payload: z.object({ paperId: z.string(), mediaId: z.string(), place: PlacementSchema }),
+});
+
+/**
  * Takes back, or puts back, *your* last action on a board — a stroke, an
  * erasure, a move or a "Clear mine".
  *
@@ -206,6 +217,7 @@ export const ClientIntentSchema = z.discriminatedUnion("type", [
   BlockPostImageIntentSchema,
   BlockPostStrokeIntentSchema,
   BlockPostMoveIntentSchema,
+  BlockPlaceImageIntentSchema,
   BoardUndoIntentSchema,
   BoardRedoIntentSchema,
   BlockEditIntentSchema,

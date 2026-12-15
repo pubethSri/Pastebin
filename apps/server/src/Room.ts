@@ -180,8 +180,14 @@ export class Room {
     }
   }
 
-  /** Strokes and moves are the same thing to everyone but the canvas. */
-  private postToBoard(conn: Conn, paperId: string, kind: "stroke" | "move", json: string): IntentResult {
+  /** Strokes, moves and pictures are the same thing to everyone but the canvas. */
+  private postToBoard(
+    conn: Conn,
+    paperId: string,
+    kind: "stroke" | "move" | "image",
+    json: string,
+    mediaId: string | null = null,
+  ): IntentResult {
     const found = this.paperOfKind(paperId, "draw");
     if (!found.ok) return found;
     // A board's own cap: MAX_BLOCKS_PER_PAPER was sized for pastes, and a
@@ -192,7 +198,7 @@ export class Room {
     const author = this.store.member(this.id, conn.memberId);
     if (!author) return fail("SESSION_INVALID", "your membership is gone");
 
-    const { block, rev } = this.store.addBoardBlock(paperId, author, kind, json);
+    const { block, rev } = this.store.addBoardBlock(paperId, author, kind, json, mediaId);
     this.store.touchRoom(this.id);
     this.toPaper(paperId, { type: "block.added", payload: { paperId, rev, block } });
     this.notifyHistory(paperId, conn.memberId);
@@ -361,6 +367,13 @@ export class Room {
         return this.postToBoard(conn, paperId, "move", JSON.stringify(move));
       }
 
+      case "block.placeImage": {
+        const { paperId, mediaId, place } = intent.payload;
+        const media = this.store.mediaMeta(mediaId);
+        if (!media || media.room_id !== this.id) return fail("MEDIA_NOT_FOUND", "that upload is gone");
+        return this.postToBoard(conn, paperId, "image", JSON.stringify(place), mediaId);
+      }
+
       case "board.undo":
         return this.stepHistory(conn, intent.payload.paperId, (p, m) => this.store.undoBoard(p, m));
 
@@ -423,7 +436,7 @@ export class Room {
           type: "block.removed",
           payload: { paperId: owned.paperId, rev, blockId: intent.payload.blockId },
         });
-        if (owned.kind === "stroke" || owned.kind === "move") this.notifyHistory(owned.paperId, conn.memberId);
+        if (this.store.paper(owned.paperId)?.kind === "draw") this.notifyHistory(owned.paperId, conn.memberId);
         this.notifyRoom();
         return OK;
       }

@@ -463,3 +463,33 @@ does not notice.
   be Ampere or Graviton as x64. `cli.test.ts` pins the platform/arch pairs
   rather than counting them, because an architecture that is merely missing
   shows up as a student with no download offered.
+
+## 11. Whiteboard: zoom and pictures (2026-12-15)
+
+`PROTOCOL_VERSION` **8**. The grid is four times finer, and `block.placeImage`
+puts a picture on a board.
+
+- **The grid went from 1600×1200 to 6400×4800.** It has to be finer than the
+  screen at `MAX_ZOOM`, or detail drawn up close snaps to it. `rescaleBoards` in
+  `db.ts` multiplies existing drawings by four, once, tracked by SQLite's
+  `user_version`. Rolling back past this means restoring a backup, because older
+  code would draw the converted strokes four times too large.
+- **Ordinary strokes cost about the same.** Simplification tolerance is divided
+  by the zoom, so extra points are kept only when you were close enough to mean
+  them. Joins are rounded at paint time (`curveBetween`), by no more than the
+  error simplification already allowed, which also helps strokes drawn earlier.
+- **Zoom never goes over the wire.** It is a view, per tab. Brush and eraser
+  widths are divided by it, so the line under your pen looks the same and comes
+  out finer on the board.
+- **A move copies pixels that may be off screen.** `planLayers` in `render.ts`
+  works backwards through the moves to find which off-screen patches are needed
+  and replays those on the side. It is checked against replaying the whole board,
+  for hundreds of random drawings. Past a memory budget it falls back to a
+  smaller, softer replay of everything, which is always correct.
+- **A picture is an `image` block with a placement in `text`.** It reuses the
+  upload, the media table and the undo history as they were. Pictures load after
+  the step that shows them, and the board replays when one lands, because a later
+  move may have copied the gap it belonged in.
+- **One finger is ambiguous, two are not.** The first finger of a pinch may start
+  a line; the second takes it back if the line is under 300 ms old. Touches
+  within half a second of a pen are a resting hand, not a pinch.

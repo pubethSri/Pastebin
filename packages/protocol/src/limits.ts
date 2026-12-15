@@ -50,15 +50,27 @@ export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
  * 375px and a desktop at 1280px can be looking at the same drawing.
  *
  * Integers, not normalised floats: `0.7331249` costs nine characters to say
- * what `1173` says in four, and every stroke is repaid on every reconnect.
+ * what `4692` says in four, and every stroke is repaid on every reconnect.
  * Both sides read these constants, so neither can drift about what an x means.
+ *
+ * Far finer than any screen at full view, and deliberately so: the grid has to
+ * still be finer than the screen at MAX_ZOOM, or detail drawn up close snaps to
+ * it and comes out jagged. Changing these means converting what is already
+ * stored — see `rescaleBoards` in the server's db.ts.
  */
-export const BOARD_WIDTH = 1600;
-export const BOARD_HEIGHT = 1200;
+export const BOARD_WIDTH = 6400;
+export const BOARD_HEIGHT = 4800;
 
-/** Stroke widths the size picker offers — small, medium, large — in board units. */
-export const BRUSH_WIDTHS = [3, 8, 16] as const;
-export const ERASER_WIDTHS = [24, 56, 110] as const;
+/** How far a viewer can zoom in. Past this the grid above starts to show. */
+export const MAX_ZOOM = 4;
+
+/**
+ * Stroke widths the size picker offers — small, medium, large — in board units
+ * at full view. Zoomed in, they are divided by the zoom, so the line under your
+ * pen looks the same on screen and can be that much finer on the board.
+ */
+export const BRUSH_WIDTHS = [12, 32, 64] as const;
+export const ERASER_WIDTHS = [96, 224, 440] as const;
 
 /**
  * Pen pressure is stored as an integer from 0 to this, for the same reason
@@ -86,7 +98,7 @@ export const MAX_STROKES_PER_PAPER = 5000;
  * well below this, so hitting it means something is wrong rather than someone
  * drew a long line.
  */
-export const MAX_STROKE_POINTS = 1000;
+export const MAX_STROKE_POINTS = 4000;
 
 /**
  * The only types accepted. Checked against the file's magic bytes on the
