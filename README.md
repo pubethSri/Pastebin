@@ -6,6 +6,12 @@ process on your PC; everyone else opens `http://<your-IP>:3000`.
 Design and decisions: [`docs/01-design.md`](docs/01-design.md).
 Cross-machine test plan for the CLI: [`docs/02-cli-testing.md`](docs/02-cli-testing.md).
 
+The landing page also draws you a fish from your suggested name, by
+[fishdraw](https://github.com/LingDong-/fishdraw) (MIT). The same words always
+give the same fish; type others under *Fish seed* for a different one. It is
+vendored in `apps/client/src/lib/fish`, with its few changes listed at the top of
+the file, and drawn in a worker so a slow fish never holds up the name field.
+
 ## Run it (the actual use case)
 
 ```bash

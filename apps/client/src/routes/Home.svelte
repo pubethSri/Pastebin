@@ -1,6 +1,7 @@
 <script lang="ts">
   import { MAX_NAME_CHARS } from "@pastebin/protocol";
   import { suggestName, suggestNameAsync } from "../lib/autoName";
+  import FishCard from "../lib/fish/FishCard.svelte";
   import { navigate } from "../lib/router.svelte";
   import { savedRooms, socket } from "../lib/socket.svelte";
 
@@ -123,4 +124,7 @@
   {:else if socket.lastError}
     <p class="text-[12px] text-rose-700">{socket.lastError.message}</p>
   {/if}
+
+  <!-- Last, so on a phone the way into a room is still the first thing there. -->
+  <FishCard {name} />
 </main>
