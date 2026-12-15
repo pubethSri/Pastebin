@@ -68,6 +68,20 @@ export function openDb(path: string): Database {
     );
     CREATE INDEX IF NOT EXISTS blocks_paper ON blocks (paper_id, created_at);
 
+    -- What each member did on a whiteboard, oldest first — the undo history. A
+    -- row with a block_id added that block; a row without one is a "Clear mine".
+    -- AUTOINCREMENT because blocks.hidden_by holds these ids, and a reused one
+    -- would bring back somebody's long-gone strokes.
+    CREATE TABLE IF NOT EXISTS board_actions (
+      id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      paper_id  TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+      author_id TEXT NOT NULL,
+      block_id  TEXT REFERENCES blocks(id) ON DELETE CASCADE,
+      undone    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS board_actions_author ON board_actions (paper_id, author_id, id);
+    CREATE INDEX IF NOT EXISTS board_actions_block ON board_actions (block_id);
+
     -- Link previews, cached by URL and shared across every room: what a public
     -- page says about itself is not room-specific. A row with a non-null
     -- error column is a cached *failure*, so a dead link isn't re-fetched on
@@ -112,6 +126,11 @@ export function openDb(path: string): Database {
   addColumnIfMissing(db, "rooms", "emptied_at", "INTEGER");
   // 'text' or 'draw'. Existing papers are text papers, which the default says.
   addColumnIfMissing(db, "papers", "kind", "TEXT NOT NULL DEFAULT 'text'");
+
+  // Which board action is hiding this block; NULL means it is on the board. An
+  // undone or cleared stroke is hidden rather than deleted, so that bringing it
+  // back puts it in its old place in the order.
+  addColumnIfMissing(db, "blocks", "hidden_by", "INTEGER");
 
   return db;
 }

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { MAX_PAPERS_PER_ROOM } from "@pastebin/protocol";
+import { MAX_PAPERS_PER_ROOM, MAX_UNDO_STEPS } from "@pastebin/protocol";
 import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -787,5 +787,189 @@ describe("persistence", () => {
 
     expect(store.roomByCode(stale.code)).toBeNull();
     expect(store.roomByCode(fresh.code)).not.toBeNull();
+  });
+});
+
+describe("board history", () => {
+  const stroke = (x: number) => ({ w: 3, e: 0 as const, p: [x, 10, x + 40, 50] });
+
+  /** A shared board, with each member's actions as one-liners. */
+  function board(n = 1) {
+    const s = scenario(n);
+    s.room.handleIntent(s.members[0]!.conn, { type: "paper.create", payload: { title: "Board", kind: "draw" } });
+    const paperId = s.store.listPaperSummaries(s.room.id).find((p) => p.kind === "draw")!.id;
+    const people = s.members.map(({ conn, ws }) => {
+      const act = (type: "board.undo" | "board.redo" | "paper.clearMine" | "paper.open") =>
+        s.room.handleIntent(conn, { type, payload: { paperId } });
+      act("paper.open");
+      return {
+        conn,
+        ws,
+        draw: (x: number) =>
+          s.room.handleIntent(conn, { type: "block.postStroke", payload: { paperId, stroke: stroke(x) } }),
+        undo: () => act("board.undo"),
+        redo: () => act("board.redo"),
+        clear: () => act("paper.clearMine"),
+        history: () => ws.last("board.history").payload,
+      };
+    });
+    /** The board as the starting x of each stroke, in order. */
+    const xs = () => s.store.listBlocks(paperId).map((b) => JSON.parse(b.text).p[0]);
+    return { ...s, paperId, people, xs };
+  }
+
+  test("undo takes back the last stroke and redo returns it", () => {
+    const { people, xs } = board();
+    const [alice] = people;
+    alice!.draw(1);
+    alice!.draw(2);
+    alice!.undo();
+    expect(xs()).toEqual([1]);
+    expect(alice!.history()).toMatchObject({ canUndo: true, canRedo: true });
+    alice!.undo();
+    expect(xs()).toEqual([]);
+    expect(alice!.history()).toMatchObject({ canUndo: false, canRedo: true });
+    alice!.redo();
+    alice!.redo();
+    expect(xs()).toEqual([1, 2]);
+    expect(alice!.history()).toMatchObject({ canUndo: true, canRedo: false });
+  });
+
+  test("undo never reaches someone else's work", () => {
+    const { people, xs } = board(2);
+    const [alice, bob] = people;
+    alice!.draw(1);
+    bob!.draw(2);
+    alice!.undo();
+    expect(xs()).toEqual([2]);
+    alice!.undo(); // nothing of hers left
+    expect(xs()).toEqual([2]);
+    expect(bob!.history()).toMatchObject({ canUndo: true, canRedo: false });
+  });
+
+  test("a redone stroke goes back under what was drawn since", () => {
+    const { people, xs } = board(2);
+    const [alice, bob] = people;
+    bob!.draw(1);
+    alice!.draw(2);
+    alice!.undo();
+    bob!.draw(3);
+    alice!.redo();
+    expect(xs()).toEqual([1, 2, 3]);
+
+    const [entry] = bob!.ws.last("blocks.restored").payload.blocks;
+    expect(JSON.parse(entry.block.text).p[0]).toBe(2);
+    expect(entry.after).toBe(bob!.ws.sent.find((m: any) => m.type === "block.added").payload.block.id);
+  });
+
+  test("Clear mine can be undone and redone", () => {
+    const { people, xs } = board(2);
+    const [alice, bob] = people;
+    alice!.draw(1);
+    bob!.draw(2);
+    alice!.draw(3);
+    alice!.clear();
+    expect(xs()).toEqual([2]);
+    alice!.undo();
+    expect(xs()).toEqual([1, 2, 3]);
+    alice!.redo();
+    expect(xs()).toEqual([2]);
+    alice!.undo();
+    alice!.undo(); // past the clear, to the stroke before it
+    expect(xs()).toEqual([1, 2]);
+  });
+
+  test("clearing nothing leaves nothing to undo", () => {
+    const { people } = board();
+    people[0]!.clear();
+    expect(people[0]!.history()).toMatchObject({ canUndo: false, canRedo: false });
+  });
+
+  test("drawing after an undo drops what was undone, for good", () => {
+    const { db, people, xs } = board();
+    const [alice] = people;
+    alice!.draw(1);
+    alice!.undo();
+    alice!.draw(2);
+    expect(alice!.history()).toMatchObject({ canRedo: false });
+    alice!.redo();
+    expect(xs()).toEqual([2]);
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM blocks").get()!.n).toBe(1);
+  });
+
+  test("every change moves rev exactly once, and an empty undo doesn't", () => {
+    const { store, people, paperId } = board();
+    const [alice] = people;
+    const rev = () => store.paper(paperId)!.rev;
+    alice!.draw(1);
+    alice!.draw(2);
+    for (const step of [alice!.undo, alice!.redo, alice!.clear, alice!.undo, alice!.redo]) {
+      const before = rev();
+      step();
+      expect(rev()).toBe(before + 1);
+    }
+    alice!.undo();
+    alice!.undo();
+    alice!.undo();
+    const before = rev();
+    alice!.undo();
+    expect(rev()).toBe(before);
+  });
+
+  test("history is limited, and strokes past the limit stay on the board", () => {
+    const { db, people, xs } = board();
+    const [alice] = people;
+    alice!.draw(0);
+    alice!.clear();
+    for (let i = 1; i <= MAX_UNDO_STEPS + 5; i++) alice!.draw(i);
+    // The stroke that old clear was hiding is gone, not waiting forever.
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM blocks WHERE hidden_by IS NOT NULL").get()!.n).toBe(0);
+    for (let i = 0; i < MAX_UNDO_STEPS + 5; i++) alice!.undo();
+    expect(xs()).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  test("undone strokes are gone from the picker and from later snapshots", () => {
+    const { store, room, people, paperId } = board();
+    const [alice] = people;
+    alice!.draw(1);
+    alice!.undo();
+    expect(store.countBlocks(paperId)).toBe(0);
+    expect(store.listPaperSummaries(room.id).find((p) => p.id === paperId)!.blockCount).toBe(0);
+    room.handleIntent(alice!.conn, { type: "paper.refresh", payload: { paperId } });
+    expect(alice!.ws.last("paper.state").payload.blocks).toEqual([]);
+  });
+
+  test("history comes back on reopening the board", () => {
+    const { room, people, paperId } = board();
+    const [alice] = people;
+    alice!.draw(1);
+    const ws = new FakeSocket();
+    const again = room.attach(ws, alice!.conn.memberId);
+    room.handleIntent(again, { type: "paper.open", payload: { paperId } });
+    expect(ws.last("board.history").payload).toEqual({ paperId, canUndo: true, canRedo: false });
+  });
+
+  test("a move is broadcast, stored and undoable like a stroke", () => {
+    const { room, store, people, paperId } = board(2);
+    const [alice, bob] = people;
+    const move = { r: [10, 10, 100, 100] as [number, number, number, number], to: [300, 300] as [number, number], cut: 1 as const };
+    expect(room.handleIntent(alice!.conn, { type: "block.postMove", payload: { paperId, move } }).ok).toBe(true);
+    const { block } = bob!.ws.last("block.added").payload;
+    expect(block.kind).toBe("move");
+    expect(JSON.parse(block.text)).toEqual(move);
+    alice!.undo();
+    expect(bob!.ws.last("block.removed").payload.blockId).toBe(block.id);
+    expect(store.countBlocks(paperId)).toBe(0);
+  });
+
+  test("a text paper has no board history", () => {
+    const { room, members, paperId } = scenario(1);
+    const [alice] = members;
+    for (const type of ["board.undo", "board.redo"] as const) {
+      expect(room.handleIntent(alice!.conn, { type, payload: { paperId } })).toMatchObject({
+        ok: false,
+        code: "WRONG_PAPER_KIND",
+      });
+    }
   });
 });

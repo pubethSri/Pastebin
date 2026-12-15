@@ -51,6 +51,7 @@
 
   const papers = $derived(socket.roomState?.papers ?? []);
   const paper = $derived(socket.paper);
+  const boardHistory = $derived(socket.history?.paperId === paper?.paperId ? socket.history : null);
   const online = $derived(socket.roomState?.members.filter((m) => m.connected) ?? []);
   const connected = $derived(socket.status === "open");
   const me = $derived(socket.identity);
@@ -278,11 +279,18 @@
   {:else if paper && paperKind === "draw"}
     {#key paper.paperId}
       <DrawView
+        paperId={paper.paperId}
         blocks={paper.blocks}
         canDraw={connected}
+        canUndo={boardHistory?.canUndo ?? false}
+        canRedo={boardHistory?.canRedo ?? false}
+        myId={me?.memberId ?? null}
         myColor={me?.color ?? "#16181d"}
         errorSignal={socket.lastError}
         onStroke={(stroke) => socket.postStroke(stroke)}
+        onMove={(id, move) => socket.postMove(id, move)}
+        onUndo={() => socket.undo()}
+        onRedo={() => socket.redo()}
         onClearMine={() => socket.clearMine()}
       />
     {/key}

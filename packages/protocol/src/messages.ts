@@ -88,6 +88,33 @@ export const BlocksClearedMessageSchema = z.object({
 });
 
 /**
+ * Blocks that were undone or cleared are back, where they were.
+ *
+ * `after` is the block each one follows (null for the very first). Position
+ * matters on a board: an eraser stroke appended at the end instead of put back
+ * in its place would rub out whatever was drawn since. Entries are in board
+ * order, so an `after` may name the entry before it.
+ */
+export const BlocksRestoredMessageSchema = z.object({
+  type: z.literal("blocks.restored"),
+  payload: z.object({
+    paperId: z.string(),
+    rev: z.number().int(),
+    blocks: z.array(z.object({ block: BlockSchema, after: z.string().nullable() })),
+  }),
+});
+
+/**
+ * Whether *you* have anything to undo or redo on a board. Sent only to the
+ * member it describes, and carries no `rev` because it says nothing about the
+ * board itself.
+ */
+export const BoardHistoryMessageSchema = z.object({
+  type: z.literal("board.history"),
+  payload: z.object({ paperId: z.string(), canUndo: z.boolean(), canRedo: z.boolean() }),
+});
+
+/**
  * The room is gone. Sent to every socket in it just before the rows go, so the
  * UI can say what happened instead of leaving people staring at a dead room
  * until some later action fails with ROOM_NOT_FOUND.
@@ -110,6 +137,8 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
   BlockUpdatedMessageSchema,
   BlockRemovedMessageSchema,
   BlocksClearedMessageSchema,
+  BlocksRestoredMessageSchema,
+  BoardHistoryMessageSchema,
   RoomClosedMessageSchema,
   ErrorMessageSchema,
 ]);

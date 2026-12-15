@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { Block, PaperKind, PaperSummary } from "@pastebin/protocol";
+import { MAX_UNDO_STEPS, type Block, type PaperKind, type PaperSummary } from "@pastebin/protocol";
 import { colorForIndex } from "./identity";
 
 export interface RoomRow {
@@ -28,6 +28,18 @@ export interface PaperRow {
   created_at: number;
   rev: number;
 }
+
+interface BoardActionRow {
+  id: number;
+  /** The block this action added; NULL when the action was a "Clear mine". */
+  block_id: string | null;
+}
+
+/** What an undo or redo did to the board, in the terms the broadcast needs. */
+export type BoardChange =
+  | { type: "removed"; rev: number; blockId: string }
+  | { type: "cleared"; rev: number }
+  | { type: "restored"; rev: number; blocks: Array<{ block: Block; after: string | null }> };
 
 /** A block row joined to its media row, which is why the `m_` columns exist. */
 interface BlockRow {
@@ -58,7 +70,7 @@ const toBlock = (r: BlockRow): Block => ({
   // Narrowed rather than cast: the column is free text as far as SQLite is
   // concerned, and a row with an unknown kind should read as a plain paste
   // rather than as a shape the client will try to parse as geometry.
-  kind: r.kind === "image" ? "image" : r.kind === "stroke" ? "stroke" : "text",
+  kind: r.kind === "image" || r.kind === "stroke" || r.kind === "move" ? r.kind : "text",
   text: r.text,
   filename: r.filename ?? null,
   media:
@@ -291,13 +303,13 @@ export class Store {
         [string]
       >(
         `SELECT p.id, p.title, p.kind, p.created_at,
-                (SELECT COUNT(*) FROM blocks b WHERE b.paper_id = p.id) AS block_count,
-                (SELECT MAX(b.created_at) FROM blocks b WHERE b.paper_id = p.id) AS last_at,
-                -- An image block has no text and a stroke block's text is JSON,
+                (SELECT COUNT(*) FROM blocks b WHERE b.paper_id = p.id AND b.hidden_by IS NULL) AS block_count,
+                (SELECT MAX(b.created_at) FROM blocks b WHERE b.paper_id = p.id AND b.hidden_by IS NULL) AS last_at,
+                -- An image block has no text and a stroke or move's text is JSON,
                 -- so without these the picker shows either a blank card for a
                 -- paper that plainly has something on it, or a wall of digits.
-                (SELECT CASE b.kind WHEN 'image' THEN '[image]' WHEN 'stroke' THEN '' ELSE b.text END
-                   FROM blocks b WHERE b.paper_id = p.id
+                (SELECT CASE b.kind WHEN 'image' THEN '[image]' WHEN 'stroke' THEN '' WHEN 'move' THEN '' ELSE b.text END
+                   FROM blocks b WHERE b.paper_id = p.id AND b.hidden_by IS NULL
                    ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1) AS last_text
            FROM papers p
           WHERE p.room_id = ?
@@ -319,19 +331,22 @@ export class Store {
 
   listBlocks(paperId: string): Block[] {
     return this.db
-      .query<BlockRow, [string]>(`${BLOCK_SELECT} WHERE b.paper_id = ? ORDER BY b.created_at ASC, b.rowid ASC`)
+      .query<BlockRow, [string]>(`${BLOCK_SELECT} WHERE b.paper_id = ? AND b.hidden_by IS NULL ORDER BY b.created_at ASC, b.rowid ASC`)
       .all(paperId)
       .map(toBlock);
   }
 
   countBlocks(paperId: string): number {
     return this.db
-      .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM blocks WHERE paper_id = ?")
+      .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM blocks WHERE paper_id = ? AND hidden_by IS NULL")
       .get(paperId)!.n;
   }
 
+  /** An undone or cleared block reads as gone, exactly as it does on the board. */
   block(blockId: string): Block | null {
-    const row = this.db.query<BlockRow, [string]>(`${BLOCK_SELECT} WHERE b.id = ?`).get(blockId);
+    const row = this.db
+      .query<BlockRow, [string]>(`${BLOCK_SELECT} WHERE b.id = ? AND b.hidden_by IS NULL`)
+      .get(blockId);
     return row ? toBlock(row) : null;
   }
 
@@ -392,24 +407,29 @@ export class Store {
   }
 
   /**
-   * A stroke, stored as JSON in the text column. Nothing about it is special:
-   * it is an author-owned block, so deletion, the authorship gate and the
-   * snapshot all work on it without knowing what it is.
+   * A stroke or a move, stored as JSON in the text column. Nothing about it is
+   * special: it is an author-owned block, so deletion, the authorship gate and
+   * the snapshot all work on it without knowing what it is. The one addition is
+   * the history row, in the same transaction, that makes it undoable.
    */
-  addStrokeBlock(paperId: string, author: MemberRow, strokeJson: string): { block: Block; rev: number } {
-    return this.insertBlock(paperId, author, {
-      kind: "stroke",
-      text: strokeJson,
-      filename: null,
-      mediaId: null,
-    });
+  addBoardBlock(
+    paperId: string,
+    author: MemberRow,
+    kind: "stroke" | "move",
+    json: string,
+  ): { block: Block; rev: number } {
+    return this.db.transaction(() => {
+      const added = this.insertBlock(paperId, author, { kind, text: json, filename: null, mediaId: null });
+      this.recordAction(paperId, author.id, added.block.id);
+      return added;
+    })();
   }
 
   private insertBlock(
     paperId: string,
     author: MemberRow,
     content: {
-      kind: "text" | "image" | "stroke";
+      kind: Block["kind"];
       text: string;
       filename: string | null;
       mediaId: string | null;
@@ -474,6 +494,151 @@ export class Store {
         .run(paperId, authorId).changes;
       return { rev: this.bumpRev(paperId), removed };
     })();
+  }
+
+  /* ----------------------------- board history ---------------------------- */
+
+  /*
+   * Undo hides, it doesn't delete. Every action has an id, and a hidden block
+   * names the action responsible: the one that added it (undone), or a "Clear
+   * mine" (in force). So undoing a clear and redoing a stroke are the same
+   * statement — show whatever this action was hiding.
+   *
+   * Every query is scoped by author, which is what makes this *your* undo:
+   * there is no id a caller could pass to reach somebody else's work.
+   */
+
+  /** "Clear mine" on a board: the undoable version of `clearBlocksByAuthor`. */
+  clearBoardByAuthor(paperId: string, authorId: string): { rev: number; removed: number } {
+    return this.db.transaction(() => {
+      const mine = this.db
+        .query<{ n: number }, [string, string]>(
+          "SELECT COUNT(*) AS n FROM blocks WHERE paper_id = ? AND author_id = ? AND hidden_by IS NULL",
+        )
+        .get(paperId, authorId)!.n;
+      // Clearing nothing isn't an action. Recording it would make the next
+      // undo appear to do nothing.
+      if (mine > 0) this.hideAllBy(paperId, authorId, this.recordAction(paperId, authorId, null));
+      return { rev: this.bumpRev(paperId), removed: mine };
+    })();
+  }
+
+  boardHistory(paperId: string, authorId: string): { canUndo: boolean; canRedo: boolean } {
+    return {
+      canUndo: this.nextUndo(paperId, authorId) !== null,
+      canRedo: this.nextRedo(paperId, authorId) !== null,
+    };
+  }
+
+  /** Takes back this member's latest action. Null when there is nothing left to undo. */
+  undoBoard(paperId: string, authorId: string): BoardChange | null {
+    return this.db.transaction((): BoardChange | null => {
+      const action = this.nextUndo(paperId, authorId);
+      if (!action) return null;
+      this.db.query("UPDATE board_actions SET undone = 1 WHERE id = ?").run(action.id);
+      if (action.block_id === null) return this.showHiddenBy(paperId, action.id);
+
+      this.db.query("UPDATE blocks SET hidden_by = ? WHERE id = ?").run(action.id, action.block_id);
+      return { type: "removed", rev: this.bumpRev(paperId), blockId: action.block_id };
+    })();
+  }
+
+  /** Puts back the action most recently undone. Null when there is none. */
+  redoBoard(paperId: string, authorId: string): BoardChange | null {
+    return this.db.transaction((): BoardChange | null => {
+      const action = this.nextRedo(paperId, authorId);
+      if (!action) return null;
+      this.db.query("UPDATE board_actions SET undone = 0 WHERE id = ?").run(action.id);
+      if (action.block_id !== null) return this.showHiddenBy(paperId, action.id);
+
+      this.hideAllBy(paperId, authorId, action.id);
+      return { type: "cleared", rev: this.bumpRev(paperId) };
+    })();
+  }
+
+  private nextUndo(paperId: string, authorId: string): BoardActionRow | null {
+    return this.db
+      .query<BoardActionRow, [string, string]>(
+        `SELECT id, block_id FROM board_actions
+          WHERE paper_id = ? AND author_id = ? AND undone = 0 ORDER BY id DESC LIMIT 1`,
+      )
+      .get(paperId, authorId);
+  }
+
+  /** The undone actions are always the newest ones, so the next to redo is the oldest of them. */
+  private nextRedo(paperId: string, authorId: string): BoardActionRow | null {
+    return this.db
+      .query<BoardActionRow, [string, string]>(
+        `SELECT id, block_id FROM board_actions
+          WHERE paper_id = ? AND author_id = ? AND undone = 1 ORDER BY id ASC LIMIT 1`,
+      )
+      .get(paperId, authorId);
+  }
+
+  private hideAllBy(paperId: string, authorId: string, actionId: number): void {
+    this.db
+      .query("UPDATE blocks SET hidden_by = ? WHERE paper_id = ? AND author_id = ? AND hidden_by IS NULL")
+      .run(actionId, paperId, authorId);
+  }
+
+  private showHiddenBy(paperId: string, actionId: number): BoardChange {
+    const returning = new Set(
+      this.db
+        .query<{ id: string }, [string, number]>(
+          "UPDATE blocks SET hidden_by = NULL WHERE paper_id = ? AND hidden_by = ? RETURNING id",
+        )
+        .all(paperId, actionId)
+        .map((r) => r.id),
+    );
+    const order = this.db
+      .query<{ id: string }, [string]>(
+        "SELECT id FROM blocks WHERE paper_id = ? AND hidden_by IS NULL ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(paperId);
+
+    const blocks: Array<{ block: Block; after: string | null }> = [];
+    order.forEach((row, i) => {
+      if (returning.has(row.id)) blocks.push({ block: this.block(row.id)!, after: order[i - 1]?.id ?? null });
+    });
+    return { type: "restored", rev: this.bumpRev(paperId), blocks };
+  }
+
+  /**
+   * Adds to a member's history. Doing something new is what makes undone work
+   * unreachable, so this is also where it — and anything past the undo limit —
+   * is finally deleted.
+   */
+  private recordAction(paperId: string, authorId: string, blockId: string | null): number {
+    // Deleting a block takes its history row with it (ON DELETE CASCADE); the
+    // second statement is for undone clears, which have no block.
+    this.db
+      .query(
+        `DELETE FROM blocks WHERE id IN
+           (SELECT block_id FROM board_actions WHERE paper_id = ? AND author_id = ? AND undone = 1)`,
+      )
+      .run(paperId, authorId);
+    this.db
+      .query("DELETE FROM board_actions WHERE paper_id = ? AND author_id = ? AND undone = 1")
+      .run(paperId, authorId);
+
+    const actionId = this.db
+      .query<{ id: number }, [string, string, string | null]>(
+        "INSERT INTO board_actions (paper_id, author_id, block_id) VALUES (?, ?, ?) RETURNING id",
+      )
+      .get(paperId, authorId, blockId)!.id;
+
+    const expired = this.db
+      .query<{ id: number }, [string, string, number]>(
+        `SELECT id FROM board_actions WHERE paper_id = ? AND author_id = ?
+          ORDER BY id DESC LIMIT -1 OFFSET ?`,
+      )
+      .all(paperId, authorId, MAX_UNDO_STEPS);
+    for (const old of expired) {
+      // Only an old clear is still hiding anything; an old stroke just stays put.
+      this.db.query("DELETE FROM blocks WHERE paper_id = ? AND hidden_by = ?").run(paperId, old.id);
+      this.db.query("DELETE FROM board_actions WHERE id = ?").run(old.id);
+    }
+    return actionId;
   }
 
   private bumpRev(paperId: string): number {

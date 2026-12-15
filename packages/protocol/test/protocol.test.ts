@@ -5,6 +5,7 @@ import {
   ClientIntentSchema,
   MAX_FILENAME_CHARS,
   MAX_STROKE_POINTS,
+  MoveSchema,
   PROTOCOL_VERSION,
   RoomCodeSchema,
   ServerMessageSchema,
@@ -14,8 +15,8 @@ import {
 describe("protocol", () => {
   // A literal on purpose: bumping the version should fail here and send you to
   // look at the client before you ship a wire change.
-  test("PROTOCOL_VERSION is 6", () => {
-    expect(PROTOCOL_VERSION).toBe(6);
+  test("PROTOCOL_VERSION is 7", () => {
+    expect(PROTOCOL_VERSION).toBe(7);
   });
 
   test("room codes normalise to four uppercase letters", () => {
@@ -62,6 +63,33 @@ describe("protocol", () => {
       payload: { paperId: "p1", text: "" },
     });
     expect(parsed.success).toBe(false);
+  });
+
+  test("pen pressure is optional, but has to match the points when it is there", () => {
+    const p = [10, 10, 20, 20];
+    expect(StrokeSchema.safeParse({ w: 3, e: 0, p, z: [0, 100] }).success).toBe(true);
+    for (const z of [[50], [50, 50, 50], [50, 101], [-1, 50], [0.5, 0.5]]) {
+      expect(StrokeSchema.safeParse({ w: 3, e: 0, p, z }).success).toBe(false);
+    }
+  });
+
+  test("a move stays on the board and does something", () => {
+    const ok = [
+      { r: [10, 10, 100, 100], to: [50, 50], cut: 1 },
+      { r: [10, 10, 100, 100], to: [50, 50], cut: 0 },
+      { r: [0, 0, 1600, 1200], to: null, cut: 1 },
+    ];
+    for (const move of ok) expect(MoveSchema.safeParse(move).success).toBe(true);
+
+    const rejected = [
+      { r: [1550, 10, 100, 100], to: [0, 0], cut: 1 }, // box hangs off the edge
+      { r: [10, 10, 100, 100], to: [1550, 10], cut: 1 }, // lands off the edge
+      { r: [10, 10, 100, 100], to: [-5, 10], cut: 1 },
+      { r: [10, 10, 0, 100], to: [50, 50], cut: 1 }, // no area
+      { r: [10, 10, 100, 100], to: [10, 10], cut: 1 }, // goes nowhere
+      { r: [10, 10, 100, 100], to: null, cut: 0 }, // neither cut nor placed
+    ];
+    for (const move of rejected) expect(MoveSchema.safeParse(move).success).toBe(false);
   });
 
   test("a stroke's geometry is validated, not trusted", () => {

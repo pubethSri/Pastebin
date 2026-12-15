@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BOARD_HEIGHT, BOARD_WIDTH, MAX_STROKE_POINTS, StrokeSchema } from "@pastebin/protocol";
-import { appendPoint, decode, encode, simplify, toBoard, type Point } from "../src/lib/stroke";
+import { appendPoint, decode, encode, pressureOf, simplify, toBoard, widthAt, type Point } from "../src/lib/stroke";
 
 const p = (x: number, y: number): Point => ({ x, y });
 
@@ -171,5 +171,56 @@ describe("encode and decode", () => {
     for (const bad of ["", "not json", "{}", '{"p":[1]}', '{"p":[1,2,3]}', "null", "[]"]) {
       expect(decode(bad)).toBeNull();
     }
+  });
+});
+
+describe("pen pressure", () => {
+  const pen = (x: number, y: number, z: number): Point => ({ x, y, z });
+
+  test("only a pen has any", () => {
+    expect(pressureOf({ pointerType: "pen", pressure: 0.5 })).toBe(50);
+    expect(pressureOf({ pointerType: "pen", pressure: 1 })).toBe(100);
+    expect(pressureOf({ pointerType: "mouse", pressure: 0.5 })).toBeUndefined();
+    expect(pressureOf({ pointerType: "touch", pressure: 0.3 })).toBeUndefined();
+  });
+
+  test("harder is wider, and half pressure is the brush's own width", () => {
+    expect(widthAt(10, 50)).toBeCloseTo(10);
+    expect(widthAt(10, undefined)).toBe(10);
+    expect(widthAt(10, 0)).toBeLessThan(widthAt(10, 50));
+    expect(widthAt(10, 100)).toBeGreaterThan(widthAt(10, 50));
+  });
+
+  test("a swell along a straight line survives simplification", () => {
+    // By shape alone this is two points, and the swell would be gone.
+    const points = Array.from({ length: 101 }, (_, i) => pen(i * 5, 300, Math.round(Math.sin((i / 100) * Math.PI) * 100)));
+    const kept = simplify(points);
+    expect(kept.length).toBeGreaterThan(4);
+    expect(kept.length).toBeLessThan(30);
+    expect(Math.max(...kept.map((q) => q.z!))).toBeGreaterThan(90);
+  });
+
+  test("steady pressure costs no extra points", () => {
+    expect(simplify(Array.from({ length: 100 }, (_, i) => pen(i * 4, 500, 60)))).toHaveLength(2);
+  });
+
+  test("pressing harder without moving still counts", () => {
+    const points = [pen(100, 100, 5)];
+    expect(appendPoint(points, pen(100, 101, 80))).toBe(false);
+    expect(points).toEqual([pen(100, 100, 80)]);
+    appendPoint(points, pen(100, 100, 10)); // easing off doesn't thin it again
+    expect(points[0]!.z).toBe(80);
+  });
+
+  test("it round-trips, in a form the server accepts", () => {
+    const points = [pen(10, 20, 0), pen(300, 400, 70), pen(900, 100, 20)];
+    const stroke = encode(points, 8, false);
+    expect(stroke.z).toEqual([0, 70, 20]);
+    expect(StrokeSchema.safeParse(stroke).success).toBe(true);
+    expect(decode(JSON.stringify(stroke))!.points).toEqual(points);
+  });
+
+  test("a mouse stroke carries no pressure at all", () => {
+    expect("z" in encode([p(1, 1), p(50, 80)], 3, false)).toBe(false);
   });
 });

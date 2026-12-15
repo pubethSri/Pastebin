@@ -5,8 +5,10 @@ import {
   type PaperKind,
   type PaperState,
   type PublicRoomState,
+  type Move,
   type Stroke,
 } from "@pastebin/protocol";
+import { restoreBlocks } from "./board";
 
 const SESSIONS_KEY = "pastebin_sessions";
 const NAME_KEY = "pastebin_name";
@@ -92,6 +94,8 @@ class RoomSocket {
   identity = $state<{ memberId: string; name: string; color: string } | null>(null);
   roomState = $state<PublicRoomState | null>(null);
   paper = $state<PaperState | null>(null);
+  /** Whether you have anything to undo or redo, and on which board. */
+  history = $state<{ paperId: string; canUndo: boolean; canRedo: boolean } | null>(null);
   lastError = $state<{ code: string; message: string } | null>(null);
   /** Set when a stored identity turned out to be dead — the room route sends you home. */
   needsJoin = $state(false);
@@ -293,6 +297,24 @@ class RoomSocket {
     if (paperId) this.send({ type: "block.postStroke", payload: { paperId, stroke } });
   }
 
+  /**
+   * Takes its paper explicitly, unlike its neighbours: a selection left floating
+   * is dropped as the board closes, by which time no paper is open any more.
+   */
+  postMove(paperId: string, move: Move): void {
+    this.send({ type: "block.postMove", payload: { paperId, move } });
+  }
+
+  undo(): void {
+    const paperId = this.paper?.paperId;
+    if (paperId) this.send({ type: "board.undo", payload: { paperId } });
+  }
+
+  redo(): void {
+    const paperId = this.paper?.paperId;
+    if (paperId) this.send({ type: "board.redo", payload: { paperId } });
+  }
+
   /** Removes everything you drew on the open paper, and nothing else. */
   clearMine(): void {
     const paperId = this.paper?.paperId;
@@ -388,6 +410,19 @@ class RoomSocket {
           ...p,
           blocks: p.blocks.filter((b) => b.authorId !== message.payload.authorId),
         }));
+        break;
+
+      // Each entry says which block it follows, so undone work goes back where
+      // it was rather than on top of what has been drawn since.
+      case "blocks.restored":
+        this.applyDelta(message.payload.paperId, message.payload.rev, (p) => ({
+          ...p,
+          blocks: restoreBlocks(p.blocks, message.payload.blocks),
+        }));
+        break;
+
+      case "board.history":
+        this.history = message.payload;
         break;
 
       case "room.closed": {

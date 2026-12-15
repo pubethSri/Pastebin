@@ -83,7 +83,7 @@ bun run check
   page's title and description. Nothing is fetched just because a link was
   pasted.
 - **Whiteboards**: a paper can be a shared drawing surface instead of a feed —
-  brush, eraser, and a **Clear mine**. See *Whiteboards* below.
+  brush with pen pressure, eraser, select-and-move, and undo/redo. See *Whiteboards* below.
 - **Images and GIFs**: Ctrl+V a screenshot, drop a file, or use the picker.
 - **Text and code files**: drop a `.ts`, a `.csv`, a bare `Dockerfile` — it
   becomes an ordinary text block, labelled with the filename it came from. See
@@ -261,8 +261,36 @@ at a glance who drew what. A stroke's colour is deliberately **not** stored on
 the stroke: it rides on the block as `authorColor`, so the two can never
 disagree and nobody can post a stroke claiming a colour that isn't theirs.
 
-**Clear mine** is therefore not the expensive thing it sounds like. It is one
-`DELETE … WHERE paper_id = ? AND author_id = ?` with one `rev` bump, and the
+**Pen pressure** comes free with Pointer Events, so an Apple Pencil or a drawing
+tablet needs no setup in the app: press harder and the line gets wider. It is
+stored as one integer from 0 to 100 per point, in an optional array that a mouse
+or finger stroke simply doesn't have. Simplification treats a change in pressure
+like a bend in the line, or a straight stroke that swells in the middle would
+collapse to its two ends. The first time a pen touches a board, **Pen only**
+turns on and fingers stop drawing, because a resting palm is otherwise
+indistinguishable from a finger. If a tablet draws at an even width on Windows,
+turn on *Windows Ink* in its driver; without it the browser sees a mouse.
+
+**Select and move is a step, not an edit.** Dropping a selection posts a `move`
+block, "take the pixels in this box and put them there", which every viewer
+replays in order with the strokes around it. That gives Paint's behaviour
+exactly: lines are cut at the box edge and erased parts stay erased. Slicing up
+the strokes themselves could do neither without rewriting other people's blocks.
+It does mean a selection picks up **everyone's** work, as the eraser always has.
+A selection floats until you click outside it, press Enter or pick another tool,
+and only then does anyone else see it move. Delete and Duplicate are the same
+block with no destination, or with the original left behind.
+
+**Undo hides, it doesn't delete.** The server keeps each member's last 100
+actions per board (`board_actions`), so undo works the same from a second tab or
+after a reconnect, and covers strokes, erasing, moves and **Clear mine**. A
+hidden block keeps its row, which is what lets redo put it back *in its old
+place*: appended at the end instead, a redone eraser stroke would rub out
+whatever had been drawn since. Every query is scoped by author, so undo cannot
+reach anyone else's work. Doing something new deletes what was undone.
+
+**Clear mine** is not the expensive thing it sounds like. It is one
+`UPDATE … WHERE paper_id = ? AND author_id = ?` with one `rev` bump, and the
 `author_id` in that WHERE clause *is* the permission check — there is no way to
 call it and touch someone else's row. The broadcast names the author rather than
 listing block ids, so it stays about sixty bytes whether five strokes went or
@@ -273,8 +301,8 @@ anyone wanting a blank board can add one, and that is already a single tap.
 canvas is never filled with a background colour — the paper colour is CSS behind
 a transparent canvas, so erasing punches through to it. Fill the canvas and you
 get a hole through the card instead. Nothing is actually destroyed by erasing:
-the strokes underneath are still blocks, so when the erasure's author clears
-their strokes, **the work under it comes back** — verified, not assumed.
+the strokes underneath are still blocks, so when the erasure's author undoes it
+or clears their strokes, **the work under it comes back** — verified, not assumed.
 
 **One shared coordinate space.** Strokes are integers in a fixed 1600×1200 board
 and each viewer letterboxes it to fit, which is the only way a phone and a

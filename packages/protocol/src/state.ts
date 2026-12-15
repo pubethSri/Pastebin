@@ -4,6 +4,7 @@ import {
   BOARD_WIDTH,
   MAX_FILENAME_CHARS,
   MAX_NAME_CHARS,
+  MAX_PRESSURE,
   MAX_STROKE_POINTS,
   MAX_TITLE_CHARS,
 } from "./limits";
@@ -61,8 +62,15 @@ export const StrokeSchema = z
       .array(z.number().int())
       .min(2)
       .max(MAX_STROKE_POINTS * 2),
+    /**
+     * Pen pressure, one value per point. Absent for a mouse or a finger, which
+     * have none to report — so an ordinary stroke costs exactly what it did
+     * before pens existed, and draws at an even width.
+     */
+    z: z.array(z.number().int().min(0).max(MAX_PRESSURE)).optional(),
   })
   .refine((s) => s.p.length % 2 === 0, { message: "points must be x,y pairs" })
+  .refine((s) => !s.z || s.z.length * 2 === s.p.length, { message: "pressure must match the points" })
   // Bounds are checked here rather than clamped on the server: a coordinate
   // outside the board is a broken client, not a drawing to be quietly repaired.
   .refine(
@@ -70,6 +78,40 @@ export const StrokeSchema = z
     { message: "points must lie inside the board" },
   );
 export type Stroke = z.infer<typeof StrokeSchema>;
+
+/**
+ * Select-and-move, stored as a step rather than as a change to any stroke:
+ * "take the pixels in this box and put them there". Every viewer replays it in
+ * order with the strokes around it, which is what makes it behave like Paint —
+ * lines are cut at the box edge and erased parts stay erased — without anybody
+ * having to slice up geometry that belongs to other people.
+ *
+ * `r` is the box, `to` is where its top-left corner lands. `to: null` drops the
+ * pixels (delete), and `cut: 0` leaves the originals behind (duplicate).
+ */
+export const MoveSchema = z
+  .object({
+    /** `[x, y, width, height]` in board units. */
+    r: z.tuple([
+      z.number().int().min(0),
+      z.number().int().min(0),
+      z.number().int().positive(),
+      z.number().int().positive(),
+    ]),
+    to: z.tuple([z.number().int().min(0), z.number().int().min(0)]).nullable(),
+    cut: z.union([z.literal(0), z.literal(1)]),
+  })
+  .refine((m) => m.r[0] + m.r[2] <= BOARD_WIDTH && m.r[1] + m.r[3] <= BOARD_HEIGHT, {
+    message: "the selection must lie inside the board",
+  })
+  // The destination too, so a move can never push part of a drawing off the edge.
+  .refine((m) => !m.to || (m.to[0] + m.r[2] <= BOARD_WIDTH && m.to[1] + m.r[3] <= BOARD_HEIGHT), {
+    message: "the destination must lie inside the board",
+  })
+  .refine((m) => (m.to ? m.to[0] !== m.r[0] || m.to[1] !== m.r[1] : m.cut === 1), {
+    message: "that move does nothing",
+  });
+export type Move = z.infer<typeof MoveSchema>;
 
 /**
  * `connected` is live socket state and is the only field here that isn't
@@ -136,12 +178,13 @@ export const BlockSchema = z.object({
   authorColor: z.string(),
   /**
    * `text` blocks carry prose/code in `text`; `image` blocks carry `media`;
-   * `stroke` blocks carry a JSON `Stroke` in `text`. Strokes reuse the text
+   * `stroke` blocks carry a JSON `Stroke` in `text` and `move` blocks a JSON
+   * `Move`. Strokes reuse the text
    * column rather than getting a table of their own — every query, the
    * authorship gate and deletion then work on them unchanged, which is the
    * whole reason a stroke is a block in the first place.
    */
-  kind: z.enum(["text", "image", "stroke"]),
+  kind: z.enum(["text", "image", "stroke", "move"]),
   /** Always a string — "" on an image block, so nothing has to null-check it. */
   text: z.string(),
   /**

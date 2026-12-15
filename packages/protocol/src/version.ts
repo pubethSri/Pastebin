@@ -6,4 +6,4 @@
  * `protocol.test.ts` asserts this as a literal on purpose: bumping it should
  * fail that test and make you look at the client.
  */
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;

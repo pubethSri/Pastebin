@@ -56,9 +56,23 @@ export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const BOARD_WIDTH = 1600;
 export const BOARD_HEIGHT = 1200;
 
-/** Stroke widths, in board units. No size picker yet — these are the two. */
-export const BRUSH_WIDTH = 3;
-export const ERASER_WIDTH = 24;
+/** Stroke widths the size picker offers — small, medium, large — in board units. */
+export const BRUSH_WIDTHS = [3, 8, 16] as const;
+export const ERASER_WIDTHS = [24, 56, 110] as const;
+
+/**
+ * Pen pressure is stored as an integer from 0 to this, for the same reason
+ * coordinates are integers: `0.5019608` is nine characters to say what `50`
+ * says in two. A hundred steps is finer than a line's width can show.
+ */
+export const MAX_PRESSURE = 100;
+
+/**
+ * How many of your own actions on one board can be undone. Undone and cleared
+ * strokes stay in the database until they fall off this list, so it is also
+ * what stops draw-clear-draw-clear from growing a board forever.
+ */
+export const MAX_UNDO_STEPS = 100;
 
 /**
  * A separate cap from `MAX_BLOCKS_PER_PAPER`, which was written for pastes: a

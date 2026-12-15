@@ -3,13 +3,14 @@ import {
   MAX_BLOCK_CHARS,
   MAX_PAPERS_PER_ROOM,
   MAX_STROKES_PER_PAPER,
+  type Block,
   type ClientIntent,
   type ErrorCode,
   type PublicRoomState,
   type ServerMessage,
 } from "@pastebin/protocol";
 import type { PaperKind } from "@pastebin/protocol";
-import type { MemberRow, PaperRow, RoomRow, Store } from "./Store";
+import type { BoardChange, MemberRow, PaperRow, RoomRow, Store } from "./Store";
 
 /** Narrow view of a WS connection — keeps `any` at the handler boundary. */
 export interface Socket {
@@ -163,6 +164,66 @@ export class Room {
         blocks: this.store.listBlocks(paper.id),
       },
     });
+    if (paper.kind === "draw") send(conn.ws, this.historyMessage(paper.id, conn.memberId));
+    return OK;
+  }
+
+  private historyMessage(paperId: string, memberId: string): ServerMessage {
+    return { type: "board.history", payload: { paperId, ...this.store.boardHistory(paperId, memberId) } };
+  }
+
+  /** To every tab this member has on the board, and to nobody else. */
+  private notifyHistory(paperId: string, memberId: string): void {
+    const message = this.historyMessage(paperId, memberId);
+    for (const conn of this.conns) {
+      if (conn.paperId === paperId && conn.memberId === memberId) send(conn.ws, message);
+    }
+  }
+
+  /** Strokes and moves are the same thing to everyone but the canvas. */
+  private postToBoard(conn: Conn, paperId: string, kind: "stroke" | "move", json: string): IntentResult {
+    const found = this.paperOfKind(paperId, "draw");
+    if (!found.ok) return found;
+    // A board's own cap: MAX_BLOCKS_PER_PAPER was sized for pastes, and a
+    // sketch would spend it in a sitting.
+    if (this.store.countBlocks(paperId) >= MAX_STROKES_PER_PAPER) {
+      return fail("PAPER_FULL", `this board is full (${MAX_STROKES_PER_PAPER} strokes)`);
+    }
+    const author = this.store.member(this.id, conn.memberId);
+    if (!author) return fail("SESSION_INVALID", "your membership is gone");
+
+    const { block, rev } = this.store.addBoardBlock(paperId, author, kind, json);
+    this.store.touchRoom(this.id);
+    this.toPaper(paperId, { type: "block.added", payload: { paperId, rev, block } });
+    this.notifyHistory(paperId, conn.memberId);
+    this.notifyRoom();
+    return OK;
+  }
+
+  private stepHistory(
+    conn: Conn,
+    paperId: string,
+    step: (paperId: string, memberId: string) => BoardChange | null,
+  ): IntentResult {
+    const found = this.paperOfKind(paperId, "draw");
+    if (!found.ok) return found;
+
+    const change = step(paperId, conn.memberId);
+    // Nothing to undo is not an error: the button was a moment out of date, and
+    // the history message below is what corrects it.
+    if (change) {
+      const { rev } = change;
+      this.store.touchRoom(this.id);
+      if (change.type === "removed") {
+        this.toPaper(paperId, { type: "block.removed", payload: { paperId, rev, blockId: change.blockId } });
+      } else if (change.type === "cleared") {
+        this.toPaper(paperId, { type: "blocks.cleared", payload: { paperId, rev, authorId: conn.memberId } });
+      } else {
+        this.toPaper(paperId, { type: "blocks.restored", payload: { paperId, rev, blocks: change.blocks } });
+      }
+      this.notifyRoom();
+    }
+    this.notifyHistory(paperId, conn.memberId);
     return OK;
   }
 
@@ -289,37 +350,38 @@ export class Room {
       }
 
       case "block.postStroke": {
-        const { paperId, stroke } = intent.payload;
-        const found = this.paperOfKind(paperId, "draw");
-        if (!found.ok) return found;
-        // A board's own cap: MAX_BLOCKS_PER_PAPER was sized for pastes, and a
-        // sketch would spend it in a sitting.
-        if (this.store.countBlocks(paperId) >= MAX_STROKES_PER_PAPER) {
-          return fail("PAPER_FULL", `this board is full (${MAX_STROKES_PER_PAPER} strokes)`);
-        }
-        const author = this.store.member(this.id, conn.memberId);
-        if (!author) return fail("SESSION_INVALID", "your membership is gone");
-
         // Already validated by StrokeSchema — width, bounds and point count —
         // so this only has to be stored.
-        const { block, rev } = this.store.addStrokeBlock(paperId, author, JSON.stringify(stroke));
-        this.store.touchRoom(this.id);
-        this.toPaper(paperId, { type: "block.added", payload: { paperId, rev, block } });
-        this.notifyRoom();
-        return OK;
+        const { paperId, stroke } = intent.payload;
+        return this.postToBoard(conn, paperId, "stroke", JSON.stringify(stroke));
       }
+
+      case "block.postMove": {
+        const { paperId, move } = intent.payload;
+        return this.postToBoard(conn, paperId, "move", JSON.stringify(move));
+      }
+
+      case "board.undo":
+        return this.stepHistory(conn, intent.payload.paperId, (p, m) => this.store.undoBoard(p, m));
+
+      case "board.redo":
+        return this.stepHistory(conn, intent.payload.paperId, (p, m) => this.store.redoBoard(p, m));
 
       /**
        * Everything the caller drew, gone. Open to any member because it can only
-       * ever reach their own rows — `clearBlocksByAuthor` is scoped by member
-       * id, so there is no authorship check to get wrong here.
+       * ever reach their own rows — both queries are scoped by member id, so
+       * there is no authorship check to get wrong here. On a board it is also
+       * undoable.
        */
       case "paper.clearMine": {
         const { paperId } = intent.payload;
         const paper = this.store.paper(paperId);
         if (!paper || paper.room_id !== this.id) return fail("PAPER_NOT_FOUND", "no such paper in this room");
 
-        const { rev, removed } = this.store.clearBlocksByAuthor(paperId, conn.memberId);
+        const { rev, removed } =
+          paper.kind === "draw"
+            ? this.store.clearBoardByAuthor(paperId, conn.memberId)
+            : this.store.clearBlocksByAuthor(paperId, conn.memberId);
         // Still broadcast when nothing went: the rev moved, and a client that
         // skipped it would refresh forever chasing a gap.
         this.store.touchRoom(this.id);
@@ -327,6 +389,7 @@ export class Room {
           type: "blocks.cleared",
           payload: { paperId, rev, authorId: conn.memberId },
         });
+        if (paper.kind === "draw") this.notifyHistory(paperId, conn.memberId);
         if (removed > 0) this.notifyRoom();
         return OK;
       }
@@ -338,7 +401,7 @@ export class Room {
         }
         const owned = this.ownedBlock(conn, blockId);
         if (!owned.ok) return owned;
-        // Neither an image nor a stroke has text to edit. A stroke's text is
+        // No image, stroke or move has text to edit. A stroke's text is
         // JSON geometry, and letting `block.edit` through would be a way to
         // write an arbitrary string into a field the board parses.
         if (owned.kind !== "text") return fail("BAD_MESSAGE", "that block has no text to edit");
@@ -360,6 +423,7 @@ export class Room {
           type: "block.removed",
           payload: { paperId: owned.paperId, rev, blockId: intent.payload.blockId },
         });
+        if (owned.kind === "stroke" || owned.kind === "move") this.notifyHistory(owned.paperId, conn.memberId);
         this.notifyRoom();
         return OK;
       }
@@ -404,7 +468,7 @@ export class Room {
     conn: Conn,
     blockId: string,
   ):
-    | { ok: true; paperId: string; kind: "text" | "image" | "stroke" }
+    | { ok: true; paperId: string; kind: Block["kind"] }
     | { ok: false; code: ErrorCode; message: string } {
     const block = this.store.block(blockId);
     if (!block) return { ok: false, code: "BLOCK_NOT_FOUND", message: "that paste is gone" };

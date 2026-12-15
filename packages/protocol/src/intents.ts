@@ -3,6 +3,7 @@ import {
   BlockTextSchema,
   FilenameSchema,
   MemberNameSchema,
+  MoveSchema,
   PaperKindSchema,
   PaperTitleSchema,
   RoomCodeSchema,
@@ -139,6 +140,30 @@ export const BlockPostStrokeIntentSchema = z.object({
   payload: z.object({ paperId: z.string(), stroke: StrokeSchema }),
 });
 
+/** One finished select-and-move on a draw paper. Sent when the selection is dropped. */
+export const BlockPostMoveIntentSchema = z.object({
+  type: z.literal("block.postMove"),
+  payload: z.object({ paperId: z.string(), move: MoveSchema }),
+});
+
+/**
+ * Takes back, or puts back, *your* last action on a board — a stroke, an
+ * erasure, a move or a "Clear mine".
+ *
+ * Neither names what to undo. The server keeps the history, so it is the same
+ * from a second tab or after a reconnect, and there is no id here that could
+ * point at somebody else's work.
+ */
+export const BoardUndoIntentSchema = z.object({
+  type: z.literal("board.undo"),
+  payload: z.object({ paperId: z.string() }),
+});
+
+export const BoardRedoIntentSchema = z.object({
+  type: z.literal("board.redo"),
+  payload: z.object({ paperId: z.string() }),
+});
+
 /**
  * Removes everything *you* drew on a paper, and nothing else.
  *
@@ -180,6 +205,9 @@ export const ClientIntentSchema = z.discriminatedUnion("type", [
   BlockPostIntentSchema,
   BlockPostImageIntentSchema,
   BlockPostStrokeIntentSchema,
+  BlockPostMoveIntentSchema,
+  BoardUndoIntentSchema,
+  BoardRedoIntentSchema,
   BlockEditIntentSchema,
   BlockDeleteIntentSchema,
 ]);
